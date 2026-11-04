@@ -1,0 +1,25 @@
+# 构建产物与本地缓存，不要提交
+.buildozer/
+bin/
+*.apk
+*.aab
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+_fonttmp/
+_subset/
+shot*.png
+_shot.py
+*.log
+.DS_Store
+
+# 完整版字体（10MB×2），仅本地保留；仓库用裁剪版
+fonts/_full/
+
+# 本地登录态与数据（绝不能提交）
+session.json
+session_cookies.json
+config.json
+token.txt

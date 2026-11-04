@@ -1,0 +1,61 @@
+name: Build Android APK
+
+# 触发方式：手动点击 或 推送到 main
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-android:
+    name: Build APK (arm64-v8a)
+    # 用 ubuntu-22.04 而非 latest：buildozer 对 24.04 的兼容性还不稳定
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3-pip python3-venv git zip unzip \
+            openjdk-17-jdk autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev \
+            libtinfo6 cmake libffi-dev libssl-dev
+
+      - name: 设置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 缓存 buildozer 构建产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            ~/.cache/pip
+          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            ${{ runner.os }}-buildozer-
+
+      - name: 安装 buildozer
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install buildozer cython==0.29.36
+
+      - name: 构建 debug APK
+        # accept-sdk-license 自动接受 Android SDK 协议，避免构建卡在交互提示
+        run: |
+          yes | buildozer -v android debug 2>&1 | tail -n 200
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: xuexitong-app-apk
+          path: bin/*.apk
+          if-no-files-found: error
+          retention-days: 30

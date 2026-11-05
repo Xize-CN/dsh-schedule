@@ -398,36 +398,56 @@ class WeekScreen(Widget):
         self._cards = []
         self.render()
 
-    def build_layout(self, model):
-        self.model = model
-        self.host.clear_widgets()
-        for c in self._cards:
-            try:
-                c.clear_widgets()
-            except Exception:
-                pass
-        self._cards = []
-        self.render()
-
     def render(self):
         m = getattr(self, "model", None)
         if not m:
             return
         self.host.clear_widgets()
+        self._cards = []
+
+        # 列表几何参数：表头与网格共用同一套，保证严格对齐
         n_sec = max(1, len(m.section_times))
         axis_w = dp(20)
         col_w = dp(100)
         gap = dp(3)
         row_h = dp(54)
+        head_h = dp(22)
         grid_h = row_h * n_sec
-        total_w = axis_w + (col_w + gap) * 7 + dp(6)
+        total_w = axis_w + (col_w + gap) * 7 + dp(4)
+        total_h = head_h + grid_h
+
         today = date.today()
         monday = m.week_monday(self.offset)
 
         self.host.width = total_w
-        self.host.height = grid_h + dp(4)
+        self.host.height = total_h
 
-        # 节次轴
+        # ---- 星期表头（与列同宽、同 x 偏移）
+        # 放在 host 内，因此横向滚动时和下面的列一起移动，不会错位。
+        for i in range(7):
+            day = monday + timedelta(days=i)
+            is_today = (day == today)
+            x = axis_w + (col_w + gap) * i
+            hl = label(WEEKDAYS[i], size=11,
+                       bold=is_today,
+                       color=C_ACCENT if is_today else C_HINT,
+                       halign="center", valign="middle")
+            hl.size_hint = (None, None)
+            hl.size = (col_w, head_h)
+            hl.text_size = (col_w, None)
+            hl.pos = (x, grid_h)
+            self.host.add_widget(hl)
+
+        # 表头下分隔线
+        sep = Widget(size_hint=(None, None), size=(total_w, dp(1)),
+                     pos=(0, grid_h - dp(1)))
+        with sep.canvas.before:
+            Color(0.90, 0.91, 0.93, 1)
+            RoundedRectangle(pos=(0, grid_h - dp(1)),
+                             size=(total_w, dp(1)))
+        self.host.add_widget(sep)
+
+        # ---- 节次轴
         for i in range(n_sec):
             lbl = label(str(i + 1), size=9, color=C_HINT, halign="right")
             lbl.size_hint = (None, None)
@@ -435,7 +455,7 @@ class WeekScreen(Widget):
             lbl.pos = (0, grid_h - row_h * (i + 1))
             self.host.add_widget(lbl)
 
-        # 每天一列
+        # ---- 每天一列
         for i in range(7):
             day = monday + timedelta(days=i)
             x = axis_w + (col_w + gap) * i
@@ -457,6 +477,9 @@ class WeekScreen(Widget):
                 card.pos = (x, top - h)
                 self.host.add_widget(card)
                 self._cards.append(card)
+
+        # 内容高度多出的部分（表头占位）让 ScrollView 知道总高度
+        self.sv.scroll_y = 1
 
     def shift(self, d):
         self.offset += d
@@ -541,16 +564,9 @@ class MainScreen(Screen):
         nav.add_widget(next_btn)
         root.add_widget(nav)
 
-        # 星期表头
-        head = BoxLayout(size_hint_y=None, height=dp(24), padding=(dp(20), 0))
-        self._head_lbls = []
-        for w in WEEKDAYS:
-            l = label(w, size=11, color=C_HINT, halign="center")
-            head.add_widget(l)
-            self._head_lbls.append(l)
-        root.add_widget(head)
-
-        # 课表
+        # 星期表头与课表一起放进 WeekScreen 的滚动内容里，
+        # 这样横向滚动时表头跟着列一起移动，始终保持对齐。
+        # （之前表头放在 ScrollView 外面，滚动后就和列错位了。）
         self.week = WeekScreen()
         self.week.bind(size=self._layout_week, pos=self._layout_week)
         root.add_widget(self.week)
@@ -589,15 +605,8 @@ class MainScreen(Screen):
         tag = "本周" if self.week.offset == 0 else f"{self.week.offset:+d}周"
         wn = f"第{wk}周 " if wk else ""
         self.title.text = f"{wn}{mon:%m/%d}-{(mon+timedelta(days=6)):%m/%d} {tag}"
-        monday = m.week_monday(self.week.offset)
-        today = date.today()
-        for i, l in enumerate(self._head_lbls):
-            d = monday + timedelta(days=i)
-            l.color = C_ACCENT if d == today else C_HINT
-            try:
-                l.bold = (d == today)
-            except Exception:
-                pass
+        # 星期表头已移入 WeekScreen 内部（随横向滚动一起移动、保持对齐），
+        # 其高亮由 WeekScreen.render() 自行处理，这里无需再设置。
         self.week.build_layout(m)
 
     def tick(self, _dt):

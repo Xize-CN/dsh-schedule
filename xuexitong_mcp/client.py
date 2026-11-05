@@ -626,15 +626,17 @@ class ChaoxingClient:
         return {"curriculum": body.get("curriculum") or {},
                 "lessons": body.get("lessonArray") or []}
 
-    def fetch_schedule_full(self, refresh: bool = False,
-                            max_empty_streak: int = 4) -> dict:
+    def fetch_schedule_full(self, refresh: bool = False) -> dict:
         """全学期课表：逐周调 fetch_schedule(week) 合并同一节课的各周出现。
 
         每周响应里同一节课只会出现一次且 weeks=该周数，所以按
         (lessonId, dayOfWeek, beginNumber, length, 教室, 老师) 聚合，
         把周数压缩回 "1-16" 串；教室/老师中途变动的课会自然拆成多行。
-        连续 max_empty_streak 周无课即认定学期结束，提前止损；
-        结果缓存 10 分钟。
+
+        不做提前止损：接口只支持按周查询，早期版本为省请求做了
+        「连续若干周无课即停」，但学期前几周可能没有课表数据
+        （新生军训、学期配置靠后等），会导致整份课表拿不到。
+        现在拉满 maxWeek，多花几次请求换取完整性；结果缓存 10 分钟。
         """
         now = time.time()
         if not refresh and self._sched_full_cache is not None \
@@ -643,15 +645,8 @@ class ChaoxingClient:
         cur = self.fetch_schedule()["curriculum"]
         max_week = min(int(cur.get("maxWeek") or 25), 30)
         merged: dict[tuple, dict] = {}
-        empty_streak = 0
         for w in range(1, max_week + 1):
             lessons = self.fetch_schedule(w)["lessons"]
-            if not lessons:
-                empty_streak += 1
-                if empty_streak >= max_empty_streak:
-                    break
-                continue
-            empty_streak = 0
             for les in lessons:
                 key = (les.get("lessonId"), les.get("dayOfWeek"),
                        les.get("beginNumber"), les.get("length"),

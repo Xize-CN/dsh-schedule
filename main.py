@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 import traceback
 from datetime import date, datetime, timedelta
 
@@ -402,6 +403,10 @@ class WeekScreen(Widget):
         super().__init__(**kw)
         self.offset = 0
         self._cards = []
+        self._suppress_scroll = False
+        # 渲染后短时间内的「钉住」状态，见 render() / _pin_tick()
+        self._pin_until = 0.0
+        self._user_touched = False
 
         # ScrollView 必须作为子控件挂进来，否则不会获得尺寸也不会绘制。
         # 只允许横向滚动：7 列在手机上放不下需要左右滑动，
@@ -419,6 +424,15 @@ class WeekScreen(Widget):
     def _layout(self, *_):
         self.sv.pos = self.pos
         self.sv.size = self.size
+        if time.time() <= self._pin_until and not self._user_touched:
+            self.sv.scroll_x = 0
+        self.sv.scroll_y = 1
+
+    def on_touch_down(self, touch):
+        # 用户一触摸就停止干预，保证手动滑动不受影响
+        if self.collide_point(*touch.pos):
+            self._user_touched = True
+        return super().on_touch_down(touch)
 
     def build_layout(self, model):
         self.model = model
@@ -430,8 +444,6 @@ class WeekScreen(Widget):
         m = getattr(self, "model", None)
         if not m:
             return
-        self.host.clear_widgets()
-        self._cards = []
 
         # 列表几何参数：表头与网格共用同一套，保证严格对齐
         n_sec = max(1, len(m.section_times))
@@ -447,8 +459,14 @@ class WeekScreen(Widget):
         today = date.today()
         monday = m.week_monday(self.offset)
 
-        self.host.width = total_w
-        self.host.height = total_h
+        # 关键顺序：先锁定 host 尺寸，再清空并重新填充。
+        # 若先 clear_widgets()，host 会短暂变成 0 尺寸，
+        # ScrollView 据此重算 scroll_x，导致画面跳动。
+        old_w = self.host.width
+        self.host.size = (total_w, total_h)
+        self._suppress_scroll = True
+        self.host.clear_widgets()
+        self._cards = []
 
         # ---- 星期表头（与列同宽、同 x 偏移）
         # 放在 host 内，因此横向滚动时和下面的列一起移动，不会错位。
@@ -506,8 +524,31 @@ class WeekScreen(Widget):
                 self.host.add_widget(card)
                 self._cards.append(card)
 
-        # 内容高度多出的部分（表头占位）让 ScrollView 知道总高度
-        self.sv.scroll_y = 1
+        # 重建 host 后，ScrollView 会根据新旧尺寸比例重算 scroll_x：
+        # 实测先跳到 +1.0 以上，稍后又漂成 -0.13，表现为画面横向跳动。
+        # 在接下来 1.5 秒内持续把位置钉在 0（仅当用户未触摸时），
+        # 覆盖 Kivy 分散在多帧里完成的布局；之后不再干预。
+        self._pin_until = time.time() + 1.5
+        self._user_touched = False
+        self._reset_scroll()
+        Clock.schedule_interval(self._pin_tick, 0.05)
+
+    def _pin_tick(self, dt):
+        if self._user_touched or time.time() > self._pin_until:
+            Clock.unschedule(self._pin_tick)
+            return
+        try:
+            if self.sv.scroll_x != 0:
+                self.sv.scroll_x = 0
+        except Exception:
+            Clock.unschedule(self._pin_tick)
+
+    def _reset_scroll(self):
+        try:
+            self.sv.scroll_x = 0
+            self.sv.scroll_y = 1
+        except Exception:
+            pass
 
     def shift(self, d):
         self.offset += d
@@ -606,8 +647,10 @@ class MainScreen(Screen):
         # 星期表头与课表一起放进 WeekScreen 的滚动内容里，
         # 这样横向滚动时表头跟着列一起移动，始终保持对齐。
         # （之前表头放在 ScrollView 外面，滚动后就和列错位了。）
+        # 尺寸同步由 WeekScreen 自己的 _layout 处理，勿在此重复绑定，
+        # 否则一次布局会触发两次 sv.size 赋值，ScrollView 多次重算
+        # scroll_x 从而出现跳动。
         self.week = WeekScreen()
-        self.week.bind(size=self._layout_week, pos=self._layout_week)
         root.add_widget(self.week)
 
         self.add_widget(root)
@@ -625,10 +668,6 @@ class MainScreen(Screen):
             lbl.text_size = (w, None)
         except Exception:
             pass
-
-    def _layout_week(self, *_):
-        self.week.sv.pos = self.week.pos
-        self.week.sv.size = self.week.size
 
     def _shift(self, d):
         self.week.shift(d)

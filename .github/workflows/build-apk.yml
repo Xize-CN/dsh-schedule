@@ -48,9 +48,24 @@ jobs:
           python3 -m pip install buildozer cython==0.29.36
 
       - name: 构建 debug APK
-        # accept-sdk-license 自动接受 Android SDK 协议，避免构建卡在交互提示
+        # 注意：不能用 `yes | buildozer`。
+        # `yes` 会无限输出，构建结束后管道不关闭，任务会一直卡到超时；
+        # 且 `| tail` 会吞掉 buildozer 的退出码，导致失败却显示成功。
+        env:
+          BUILDOZER_WARN_ON_ROOT: "0"
         run: |
-          yes | buildozer -v android debug 2>&1 | tail -n 200
+          set -o pipefail
+          buildozer -v android debug 2>&1 | tee build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: 上传构建日志（无论成败）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: 上传 APK
         uses: actions/upload-artifact@v4

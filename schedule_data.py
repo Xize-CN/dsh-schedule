@@ -188,16 +188,43 @@ class ScheduleModel:
                                           ms_to_date)
 
         cur = raw.get("curriculum") or {}
-        sec = parse_section_times(cur.get("lessonTimeConfigArray"))
+        raw_times = cur.get("lessonTimeConfigArray") or []
+        sec = parse_section_times(raw_times)
 
         first = cur.get("firstWeekDate") or cur.get("firstWeekDateReal")
         first_monday = ms_to_date(first) if first else None
 
+        lessons_raw = raw.get("lessons") or []
+
+        # 节次表可能不完整：不同学校配置不同，某些学校的数组里会有空项，
+        # parse_section_times 会跳过它们，导致 sec 比实际节次少。
+        # 若直接用 len(sec) 做越界判断，后面的课会被整批丢弃
+        # （实测同学学校的 12 节制配置，若末位为空则实际只剩 11 节）。
+        #
+        # 这里按「课程里出现的最大节次」补充占位时间，确保不丢课。
+        max_begin = 0
+        for les in lessons_raw:
+            try:
+                b = int(les.get("beginNumber") or 0)
+                ln = int(les.get("length") or 1)
+                max_begin = max(max_begin, b + max(0, ln - 1))
+            except Exception:
+                pass
+        if max_begin > len(sec):
+            sec = _pad_section_times(sec, max_begin, raw_times)
+
         out: list[Lesson] = []
-        for les in raw.get("lessons") or []:
+        for les in lessons_raw:
             begin = int(les.get("beginNumber") or 1)
             length = int(les.get("length") or 1)
             if not (1 <= begin <= len(sec)):
+                # 记录被跳过的课，便于排查（不打印用户隐私内容）
+                try:
+                    import crashlog as _cl
+                    _cl.write(f"跳过越界课程: begin={begin} length={length} "
+                              f"节次表={len(sec)}")
+                except Exception:
+                    pass
                 continue
             st = sec[begin - 1][0]
             en = sec[min(begin + length - 2, len(sec) - 1)][1]
@@ -315,6 +342,50 @@ class ScheduleModel:
             return m
         except Exception:
             return None
+
+
+def _pad_section_times(sec: list[tuple[time, time]], need: int,
+                       raw_times: list) -> list[tuple[time, time]]:
+    """把关次表补足到 need 节，避免因个别空项导致后续课程被丢弃。
+
+    优先从原始数组里解析每一项（包括 parse_section_times 跳过的位置）；
+    仍无法解析的位置，按前后已解析节次的间隔估算一个合理时段。
+    """
+    from datetime import datetime as _dt
+
+    result: list[tuple[time, time]] = list(sec)
+    parsed: list[tuple[time, time] | None] = []
+    for item in raw_times:
+        got = None
+        try:
+            s = str(item or "").strip()
+            if "-" in s:
+                a, b = s.split("-", 1)
+                a = a.strip().strip("：:“”\"'")
+                b = b.strip().strip("：:“”\"'")
+                got = (_dt.strptime(a, "%H:%M").time(),
+                       _dt.strptime(b, "%H:%M").time())
+        except Exception:
+            got = None
+        parsed.append(got)
+
+    # 如果原始数组项数与解析结果一致，直接用（保持下标对齐）
+    if len(parsed) == len(sec) and all(p is not None for p in parsed):
+        result = [p for p in parsed if p]
+
+    while len(result) < need:
+        # 以最后一节的结束时间为起点，按 45 分钟节长 + 10 分钟间隔顺延
+        try:
+            last_end = result[-1][1]
+            h, m = last_end.hour, last_end.minute
+            start_min = h * 60 + m + 10
+            end_min = start_min + 45
+            st = time((start_min // 60) % 24, start_min % 60)
+            en = time((end_min // 60) % 24, end_min % 60)
+            result.append((st, en))
+        except Exception:
+            result.append((time(8, 0), time(8, 45)))
+    return result
 
 
 def make_client():

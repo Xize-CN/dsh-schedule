@@ -21,9 +21,23 @@ source.exclude_patterns = *.pyc, shot*.png, _shot.py, _fonttmp
 version = 1.0.0
 
 # ---------------------------- 依赖
-# KivyMD 2.0 要求 kivy>=2.3.0；materialyoucolor 自带 Android wheel，
-# 若无 wheel 则由 sdist 编译（需要 Cython）。
-requirements = python3,kivy==2.3.1,kivymd==2.0.0,plyer,requests,pycryptodome
+#
+# 重要：python-for-android **不会自动解析并打包纯 Python 依赖**，
+# 每个包都必须显式列出，否则运行时 ImportError。
+#
+# 曾经的闪退原因：只写了 kivymd，导致 kivymd 的依赖
+# materialyoucolor / materialshapes / asynckivy 全部缺失，
+# 而 kivymd/theming.py 在模块顶层 import materialyoucolor，
+# 于是 App 在导入阶段就崩溃（连 crashlog 都来不及运行）。
+# 实测设备上 site-packages 里确实没有这三个包。
+#
+# KivyMD 2.0 的完整依赖：
+#   kivy>=2.3.0       -> 有 recipe
+#   pillow            -> 有 recipe
+#   materialyoucolor  -> 含 C 扩展，p4a 会用 sdist 编译
+#   materialshapes    -> 纯 Python
+#   asynckivy>=0.6,<0.7 -> 纯 Python
+requirements = python3,kivy==2.3.1,kivymd==2.0.0,materialyoucolor,materialshapes,asynckivy,plyer,requests,pycryptodome
 
 # ---------------------------- Android
 android.archs = arm64-v8a

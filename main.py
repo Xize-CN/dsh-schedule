@@ -160,11 +160,19 @@ class LessonCard(Widget):
         self._box.add_widget(self._name)
 
         self._loc = None
+        self._tea = None
         self._time = None
         if not compact:
+            if lesson.teacher:
+                self._tea = label(lesson.teacher, size=9, color=(0.52, 0.55, 0.62, 1),
+                                  halign="left", valign="top",
+                                  shorten=True, shorten_from="right")
+                self._tea.size_hint = (None, None)
+                self._box.add_widget(self._tea)
             if lesson.location:
                 self._loc = label(lesson.location, size=9, color=C_SUB,
-                                  halign="left", valign="top")
+                                  halign="left", valign="top",
+                                  shorten=True, shorten_from="right")
                 self._loc.size_hint = (None, None)
                 self._box.add_widget(self._loc)
             self._time = label(f"{lesson.start:%H:%M}-{lesson.end:%H:%M}",
@@ -190,8 +198,9 @@ class LessonCard(Widget):
         self._box.pos = (self.x + pad_l, self.y + pad_b)
         self._box.size = (w, h)
 
+        # 自下而上排布：时间 → 教室 → 教师 → 课程名（占剩余高度）
         y = 0
-        line = dp(12)
+        line = dp(11)
         if self._time is not None:
             self._time.text_size = (w, None)
             self._time.size = (w, line)
@@ -201,6 +210,11 @@ class LessonCard(Widget):
             self._loc.text_size = (w, None)
             self._loc.size = (w, line)
             self._loc.pos = (0, y)
+            y += line
+        if self._tea is not None:
+            self._tea.text_size = (w, None)
+            self._tea.size = (w, line)
+            self._tea.pos = (0, y)
             y += line
         self._name.text_size = (w, None)
         self._name.size = (w, max(dp(14), h - y))

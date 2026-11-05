@@ -18,11 +18,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: 安装系统依赖
+        # 注意：这里不装 openjdk，JDK 统一由下一步 setup-java 提供，
+        # 避免 apt 版与 Temurin 版同时存在、JAVA_HOME 指向混乱。
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             python3-pip python3-venv git zip unzip \
-            openjdk-17-jdk autoconf libtool pkg-config \
+            autoconf libtool pkg-config \
             zlib1g-dev libncurses5-dev libncursesw5-dev \
             libtinfo6 cmake libffi-dev libssl-dev
 
@@ -31,6 +33,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: 验证 Java
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME"
+          java -version
 
       - name: 缓存 buildozer 构建产物
         uses: actions/cache@v4
@@ -43,20 +50,39 @@ jobs:
             ${{ runner.os }}-buildozer-
 
       - name: 安装 buildozer
+        # cython 不锁死版本：buildozer 会自行拉取兼容版本，
+        # 手动锁 0.29.36 易与新版 pip/buildozer 冲突
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install buildozer cython==0.29.36
+          python3 -m pip install --upgrade pip setuptools wheel
+          python3 -m pip install buildozer
+          buildozer --version
+          python3 -c "import cython; print('cython', cython.__version__)" || echo "cython 后续由 buildozer 自动安装"
+
+      - name: 预设 Android SDK 许可
+        # sdkmanager 会弹出 "Accept? (y/N)" 等交互确认。CI 无终端应答，
+        # 结果是跳过安装 build-tools，最终报 "Aidl not found"。
+        # 正确做法是把 License 哈希写进 licenses 目录，sdkmanager 读到即视为已接受。
+        # （早期版本本工作流用 `yes | buildozer` 来应答，但那会让管道永不关闭、
+        #   任务卡到超时，且吞掉退出码，故改为预写许可文件。）
+        run: |
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK/licenses"
+          echo "24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$SDK/licenses/android-sdk-license"
+          echo "84831b9409646a918e30573bab4c9c91346d8abd" > "$SDK/licenses/android-sdk-preview-license"
+          echo "d56f5187479451eabf01fb78af6dfcb131a6481e" >> "$SDK/licenses/android-sdk-license"
+          echo "已写入许可文件:"
+          ls -la "$SDK/licenses/"
 
       - name: 构建 debug APK
-        # 注意：不能用 `yes | buildozer`。
-        # `yes` 会无限输出，构建结束后管道不关闭，任务会一直卡到超时；
-        # 且 `| tail` 会吞掉 buildozer 的退出码，导致失败却显示成功。
+        # 用 PIPESTATUS 取 buildozer 的真实退出码，tee 保留完整日志。
+        # 加 `yes` 兜底：万一还有未覆盖的交互提示，也能自动应答；
+        # 由于前面已预写许可，正常情况下 buildozer 不会卡在这里。
         env:
           BUILDOZER_WARN_ON_ROOT: "0"
         run: |
           set -o pipefail
-          buildozer -v android debug 2>&1 | tee build.log
-          exit ${PIPESTATUS[0]}
+          yes | buildozer -v android debug 2>&1 | tee build.log
+          exit ${PIPESTATUS[1]}
 
       - name: 上传构建日志（无论成败）
         if: always()

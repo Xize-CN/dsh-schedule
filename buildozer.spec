@@ -27,9 +27,14 @@ requirements = python3,kivy==2.3.1,kivymd==2.0.0,plyer,requests,pycryptodome
 
 # ---------------------------- Android
 android.archs = arm64-v8a
+
+# API 级别与 build-tools 必须配套。
+# 日志显示 buildozer 会自行选择最新的 build-tools（37.0.0），
+# 与 api=33 不匹配容易在打包阶段报错，这里显式钉住 33.0.2。
 android.api = 33
 android.minapi = 21
 android.ndk_api = 21
+android.build_tools_version = 33.0.2
 
 # 联网（登录学习通）+ 网络状态检测
 android.permissions = INTERNET, ACCESS_NETWORK_STATE

@@ -32,16 +32,51 @@ def _is_android() -> bool:
 
 
 def app_data_dir() -> str:
-    """App 私有数据目录。"""
+    """App 私有数据目录。
+
+    Android 上**只能**写应用自己的私有目录（ANDROID_PRIVATE）。
+    之前用 os.path.expanduser("~") 兜底是错的：Android 上 HOME 可能未设置，
+    展开成 "/" 或空串，makedirs 会抛 PermissionError 导致启动即闪退。
+    这里改为逐级尝试、全部失败也返回一个存在且可写的路径。
+    """
+    candidates: list[str] = []
+
     if _is_android():
-        # Android 上只能写自己的私有目录
-        base = os.environ.get("ANDROID_PRIVATE") or os.path.join(
-            os.path.expanduser("~"), ".xuexitong")
+        for key in ("ANDROID_PRIVATE", "ANDROID_APP_PATH"):
+            v = os.environ.get(key)
+            if v:
+                candidates.append(v)
+        # python-for-android 的约定：私有目录在 app 目录下的 files 子目录
+        app = os.environ.get("ANDROID_APP_PATH")
+        if app:
+            candidates.append(os.path.join(app, "files"))
     else:
         base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        base = os.path.join(base, "xuexitong-app")
-    os.makedirs(base, exist_ok=True)
-    return base
+        candidates.append(os.path.join(base, "xuexitong-app"))
+        # 桌面兜底：用户主目录下（而不是 cwd）
+        candidates.append(os.path.join(os.path.expanduser("~"), ".xuexitong-app"))
+
+    # 最后的兜底：当前工作目录（Android 上通常可写）
+    try:
+        candidates.append(os.getcwd())
+    except Exception:
+        pass
+
+    for c in candidates:
+        try:
+            os.makedirs(c, exist_ok=True)
+            # 实际写一次，确认可写（makedirs 成功不代表能写文件）
+            probe = os.path.join(c, ".write_probe")
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+            return c
+        except Exception:
+            continue
+
+    # 全部失败时返回临时目录，至少不抛异常
+    import tempfile
+    return tempfile.gettempdir()
 
 
 def _cache_file() -> str:

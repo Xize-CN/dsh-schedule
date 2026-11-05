@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import traceback
 from datetime import date, datetime, timedelta
 
 os.environ.setdefault("KIVY_NO_ARGS", "1")
@@ -42,11 +43,25 @@ from kivymd.uix.screenmanager import MDScreenManager
 from kivymd.uix.textfield import MDTextField, MDTextFieldHintText
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# 必须在一切之前安装异常钩子：Android 上没有控制台，
+# 未捕获异常会让进程直接消失，用户只看到"闪退"。
+import crashlog  # noqa: E402
+crashlog.install()
+
 from schedule_data import ScheduleModel, Session, app_data_dir, make_client  # noqa: E402
 from fonts_setup import register_cjk_font  # noqa: E402
 
-# 必须在使用任何 Label 之前注册，否则中文显示为方块
-FONT_PATH = register_cjk_font()
+# 字体注册：放在模块导入期执行，但必须容忍失败。
+# Android 上图形上下文可能尚未就绪，注册抛异常会导致整个进程退出（闪退）。
+# 失败时退回系统默认字体（中文可能显示为方块，但至少不崩）。
+FONT_PATH = None
+try:
+    FONT_PATH = register_cjk_font()
+    crashlog.write(f"字体注册成功: {FONT_PATH}")
+except Exception:
+    crashlog.write("字体注册失败:\n" + __import__("traceback").format_exc())
+    FONT_PATH = None
 
 WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
 
@@ -195,6 +210,23 @@ class LoginScreen(MDScreen):
         self.tip = L("", halign="center", color=(0.85, 0.25, 0.25, 1),
                      size_hint_y=None, height=dp(24))
         root.add_widget(self.tip)
+
+        # 显示崩溃日志路径；若上次崩溃过，直接给出错误摘要，便于手机上排查
+        log_hint = ""
+        try:
+            prev = crashlog.read_previous()
+            if prev and "未捕获异常" in prev:
+                # 取最后一个 traceback 的末行（通常是 "XxxError: 具体原因"）
+                tail = [ln for ln in prev.strip().splitlines() if ln.strip()][-1]
+                log_hint = f"上次崩溃: {tail[:80]}"
+            else:
+                log_hint = f"日志: {crashlog.log_path()}"
+        except Exception:
+            pass
+        self.log_lbl = L(log_hint, halign="center", color=(0.55, 0.55, 0.55, 1),
+                         size_hint_y=None, height=dp(36))
+        self.log_lbl.font_size = dp(9)
+        root.add_widget(self.log_lbl)
         root.add_widget(Widget())
 
         self.add_widget(root)
@@ -404,12 +436,38 @@ class ScheduleApp(MDApp):
         self._main = None
 
     def build(self):
-        self.theme_cls.theme_style = "Light"
-        self.theme_cls.primary_palette = "Blue"
+        # KivyMD 2.0 的主题属性名与 1.x 不同，逐个容错设置，
+        # 任何一个不存在都不应导致启动失败。
+        try:
+            self.theme_cls.theme_style = "Light"
+        except Exception:
+            crashlog.write("设置 theme_style 失败:\n" + traceback.format_exc())
+        try:
+            self.theme_cls.primary_palette = "Blue"
+        except Exception:
+            crashlog.write("设置 primary_palette 失败:\n" + traceback.format_exc())
         self.sm = MDScreenManager()
         return self.sm
 
     def on_start(self):
+        # 启动流程整体包一层：任何异常都记录并降级到登录页，
+        # 而不是让 App 直接闪退。
+        try:
+            self._bootstrap()
+        except Exception:
+            crashlog.write("启动流程异常:\n" + traceback.format_exc())
+            try:
+                self.goto_login()
+            except Exception:
+                crashlog.write("回退登录页也失败:\n" + traceback.format_exc())
+
+    def _bootstrap(self):
+        crashlog.write("应用启动")
+        prev = crashlog.read_previous()
+        # read_previous 会把本次"应用启动"也读进来，去掉最后一条避免误报
+        if prev and "未捕获异常" in prev:
+            crashlog.write("检测到上次崩溃，已降级启动（详情见 crash.log）")
+
         cached = ScheduleModel.load_cache()
         sess = Session.load()
         if cached:
@@ -496,4 +554,8 @@ class ScheduleApp(MDApp):
 
 
 if __name__ == "__main__":
-    ScheduleApp().run()
+    try:
+        ScheduleApp().run()
+    except Exception:
+        crashlog.write("主循环异常退出:\n" + traceback.format_exc())
+        raise

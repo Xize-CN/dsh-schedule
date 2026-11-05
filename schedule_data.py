@@ -275,6 +275,20 @@ class ScheduleModel:
             sec, d.get("school_year") or "",
         )
 
+    def prune_past(self, today: date | None = None) -> int:
+        """丢弃已过去的课程实例，返回删除条数。
+
+        在每次登录/刷新拉取新课表后调用，避免缓存无限增长。
+        只删除**日期严格早于今天**的实例；今天与未来的课全部保留，
+        因此不影响查看当前周、未来周以及"今日课程"。
+        """
+        t = today or date.today()
+        keep = [x for x in self.lessons if x.day >= t]
+        removed = len(self.lessons) - len(keep)
+        if removed > 0:
+            self.lessons = keep
+        return removed
+
     def save_cache(self) -> None:
         try:
             with open(_cache_file(), "w", encoding="utf-8") as f:
@@ -286,7 +300,12 @@ class ScheduleModel:
     def load_cache() -> "ScheduleModel | None":
         try:
             with open(_cache_file(), encoding="utf-8") as f:
-                return ScheduleModel.from_dict(json.load(f))
+                m = ScheduleModel.from_dict(json.load(f))
+            # 启动时也清理一次：长期未打开 App 的情况下，
+            # 缓存里可能残留大量已过去的课程。
+            if m.prune_past() > 0:
+                m.save_cache()
+            return m
         except Exception:
             return None
 

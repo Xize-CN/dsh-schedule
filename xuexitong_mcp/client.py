@@ -627,13 +627,21 @@ class ChaoxingClient:
                 "lessons": body.get("lessonArray") or []}
 
     def fetch_schedule_full(self, refresh: bool = False,
-                            max_empty_streak: int = 4) -> dict:
+                            max_empty_streak: int = 8) -> dict:
         """全学期课表：逐周调 fetch_schedule(week) 合并同一节课的各周出现。
 
         每周响应里同一节课只会出现一次且 weeks=该周数，所以按
         (lessonId, dayOfWeek, beginNumber, length, 教室, 老师) 聚合，
         把周数压缩回 "1-16" 串；教室/老师中途变动的课会自然拆成多行。
-        连续 max_empty_streak 周无课即认定学期结束，提前止损；
+
+        关于「提前止损」：
+            早期版本用「连续 4 周无课就 break」，但不同学校的学期起始
+            差异很大——有的学校前 4 周（甚至更久）都没有课表数据
+            （新生军训、学期配置靠后等），会被误判为「学期结束」，
+            导致整份课表拿不到（表现为「课表全空」）。
+            现在改为：**先跳过前面的空周继续往后找**，只有连续
+            max_empty_streak 个空周才停止；且一旦已拉取到课程，
+            空周连续 2 次即认为学期末尾（后面确实没课了）。
         结果缓存 10 分钟。
         """
         def _log(msg):
@@ -661,10 +669,9 @@ class ChaoxingClient:
             try:
                 lessons = self.fetch_schedule(w)["lessons"]
             except Exception as e:
-                # 单周失败不应中断整体，但要记录下来
                 _log(f"第{w}周请求失败: {type(e).__name__}: {e}")
-                empty_streak += 1
                 detail.append(f"{w}:ERR")
+                empty_streak += 1
                 if empty_streak >= max_empty_streak:
                     detail.append("BREAK")
                     break
@@ -672,7 +679,9 @@ class ChaoxingClient:
             detail.append(f"{w}:{len(lessons)}")
             if not lessons:
                 empty_streak += 1
-                if empty_streak >= max_empty_streak:
+                # 已拉取到课程后，空周门槛收紧：学期末尾通常连着没课
+                limit = 2 if merged else max_empty_streak
+                if empty_streak >= limit:
                     detail.append("BREAK")
                     break
                 continue

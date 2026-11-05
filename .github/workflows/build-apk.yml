@@ -12,6 +12,10 @@ jobs:
     # 用 ubuntu-22.04 而非 latest：buildozer 对 24.04 的兼容性还不稳定
     runs-on: ubuntu-22.04
     timeout-minutes: 90
+    # 进程替换 <(...) 需要 bash，GitHub 默认用 bash 但显式声明更稳
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: 检出代码
@@ -39,15 +43,19 @@ jobs:
           echo "JAVA_HOME=$JAVA_HOME"
           java -version
 
-      - name: 缓存 buildozer 构建产物
+      - name: 缓存 pip 与 python-for-android 源码
+        # 注意：**不要**缓存整个 ~/.buildozer。
+        # 它包含 android-sdk / android-ndk，一旦某次下载不完整就被固化进缓存，
+        # 下次构建看到目录存在便跳过下载，随后报 "sdkmanager does not exist"。
+        # 这里只缓存可安全复用的部分：pip 缓存与 p4a 的 git 源码。
         uses: actions/cache@v4
         with:
           path: |
-            ~/.buildozer
             ~/.cache/pip
-          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+            ~/.buildozer/android/platform/python-for-android
+          key: ${{ runner.os }}-p4a-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            ${{ runner.os }}-buildozer-
+            ${{ runner.os }}-p4a-
 
       - name: 安装 buildozer
         # cython 不锁死版本：buildozer 会自行拉取兼容版本，
@@ -58,12 +66,34 @@ jobs:
           buildozer --version
           python3 -c "import cython; print('cython', cython.__version__)" || echo "cython 后续由 buildozer 自动安装"
 
+      - name: 清理残缺的 Android SDK/NDK
+        # 防御性步骤：若缓存或历史残留里有不完整的 SDK（缺 sdkmanager），
+        # buildozer 会误判"已安装"而跳过下载，导致后续找不到 sdkmanager。
+        # 这里检查关键文件，缺失则整个目录删除，强制重新下载。
+        run: |
+          PLAT="$HOME/.buildozer/android/platform"
+          SDK="$PLAT/android-sdk"
+          if [ -d "$SDK" ]; then
+            if [ ! -x "$SDK/tools/bin/sdkmanager" ] && [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+              echo "检测到残缺的 SDK（缺 sdkmanager），删除以强制重新下载"
+              rm -rf "$SDK"
+            else
+              echo "SDK 完整，保留"
+            fi
+          else
+            echo "无历史 SDK，将全新下载"
+          fi
+          NDK_DIR=$(ls -d "$PLAT"/android-ndk-* 2>/dev/null | head -1 || true)
+          if [ -n "$NDK_DIR" ] && [ ! -d "$NDK_DIR/toolchains" ]; then
+            echo "检测到残缺的 NDK（缺 toolchains），删除"
+            rm -rf "$NDK_DIR"
+          fi
+
       - name: 预设 Android SDK 许可
         # sdkmanager 会弹出 "Accept? (y/N)" 等交互确认。CI 无终端应答，
         # 结果是跳过安装 build-tools，最终报 "Aidl not found"。
         # 正确做法是把 License 哈希写进 licenses 目录，sdkmanager 读到即视为已接受。
-        # （早期版本本工作流用 `yes | buildozer` 来应答，但那会让管道永不关闭、
-        #   任务卡到超时，且吞掉退出码，故改为预写许可文件。）
+        # 注意：这一步必须在上面的清理之后执行，否则许可文件会被一起删掉。
         run: |
           SDK="$HOME/.buildozer/android/platform/android-sdk"
           mkdir -p "$SDK/licenses"
@@ -74,15 +104,20 @@ jobs:
           ls -la "$SDK/licenses/"
 
       - name: 构建 debug APK
-        # 用 PIPESTATUS 取 buildozer 的真实退出码，tee 保留完整日志。
-        # 加 `yes` 兜底：万一还有未覆盖的交互提示，也能自动应答；
-        # 由于前面已预写许可，正常情况下 buildozer 不会卡在这里。
+        # 为什么这样写：
+        # 1) 不能用 `yes | buildozer | tee` 加 pipefail：
+        #    buildozer 结束后 yes 收不到读者，抛 SIGPIPE 退出码非零，
+        #    pipefail 会把整个管道判为失败（日志里可见 "yes: standard output: Broken pipe"）。
+        # 2) 用进程替换 `<(yes)` 把应答喂给 buildozer 的 stdin，
+        #    真正要看的只有 buildozer 自己的退出码。
+        # 3) 许可已预写，正常情况下根本不会有交互提示，yes 只是兜底。
         env:
           BUILDOZER_WARN_ON_ROOT: "0"
         run: |
-          set -o pipefail
-          yes | buildozer -v android debug 2>&1 | tee build.log
-          exit ${PIPESTATUS[1]}
+          buildozer -v android debug > >(tee build.log) 2>&1 < <(yes)
+          rc=$?
+          echo "buildozer exit code: $rc"
+          exit $rc
 
       - name: 上传构建日志（无论成败）
         if: always()

@@ -83,7 +83,11 @@ def course_color(name: str):
 
 
 class RoundedBox(Widget):
-    """带圆角背景的容器：把子布局放进 content，背景随之缩放。"""
+    """带圆角背景的容器。
+
+    Widget 本身不布局子控件，所以这里在 add_widget 时把唯一的子控件
+    铺满自身（除非它显式设置了 size_hint）。
+    """
 
     def __init__(self, bg=C_CARD, radius=dp(12), border=None, **kw):
         super().__init__(**kw)
@@ -99,6 +103,18 @@ class RoundedBox(Widget):
                 self._bc = Color(*border)
                 self._line = Line(width=dp(1))
         self.bind(pos=self._sync, size=self._sync)
+
+    def add_widget(self, widget, *a, **kw):
+        super().add_widget(widget, *a, **kw)
+        # 若子控件未显式指定尺寸，则铺满本容器。
+        # 注意：用默认 size_hint 判断，避免覆盖调用方已设定的布局。
+        try:
+            if tuple(widget.size_hint) == (1, 1) and not widget.pos_hint:
+                widget.pos = self.pos
+                widget.size = self.size
+                self.bind(pos=widget.setter("pos"), size=widget.setter("size"))
+        except Exception:
+            pass
 
     def _sync(self, *_):
         self._rect.pos = self.pos
@@ -451,32 +467,44 @@ class MainScreen(Screen):
         root.add_widget(top)
 
         # 下一节课条
+        # 踩过的坑：
+        #   1) Label 直接放进 Widget（RoundedBox）时，Label 的 size_hint
+        #      默认 (1,1) 但 Widget 不布局子控件，导致尺寸未定、文字绘制偏移。
+        #   2) 中间加 RelativeLayout 再用绝对坐标，会被 RelativeLayout 的
+        #      pos_hint 重置，文字跑到左下角并被 shorten 截断。
+        # 现在：让 Label 自己铺满（RoundedBox.add_widget 会把 size_hint=(1,1)
+        # 的子控件设为与容器同尺寸），再用 padding 控制内边距。
         nb = BoxLayout(size_hint_y=None, height=dp(56),
                        padding=(dp(14), dp(2), dp(14), dp(6)))
         bar = RoundedBox(bg=(0.26, 0.53, 0.96, 0.10))
         self.next_lbl = label("", size=12, color=C_TEXT, halign="center",
-                              shorten=True, shorten_from="right")
-        # 用 anchor 让文字在圆角条内居中，避免越界
-        self.next_lbl.size_hint = (1, None)
-        self.next_lbl.height = dp(18)
+                              valign="middle", shorten=True, shorten_from="right")
+        self.next_lbl.padding_x = dp(12)
+        self.next_lbl.size_hint = (1, 1)
         bar.add_widget(self.next_lbl)
+        # Label 拿到尺寸后再设置 text_size（否则 shorten 会按 0 宽截断）
+        self.next_lbl.bind(size=self._sync_next)
         self._next_bar = bar
-        bar.bind(pos=self._sync_next, size=self._sync_next)
         nb.add_widget(bar)
         root.add_widget(nb)
         self._nb = nb
 
         # 周切换
+        # 注意：用 ASCII 的 < > 而非 ‹ ›。
+        # 字体是 GB2312 裁剪版（Noto Sans SC），不含 U+2039/203A，
+        # 那些字符会渲染成空白，看起来像按钮没有图标。
         nav = BoxLayout(size_hint_y=None, height=dp(36),
                         padding=(dp(10), 0), spacing=dp(4))
-        prev_btn = FlatButton(text="‹", bg=(0.92, 0.94, 0.97, 1), fg=C_TEXT,
+        prev_btn = FlatButton(text="<", bg=(0.92, 0.94, 0.97, 1), fg=C_TEXT,
                               size_hint_x=None, width=dp(44))
+        prev_btn.font_size = dp(18)
         prev_btn.bind(on_release=lambda *a: self._shift(-1))
         nav.add_widget(prev_btn)
         self.title = label("", size=13, bold=True, halign="center")
         nav.add_widget(self.title)
-        next_btn = FlatButton(text="›", bg=(0.92, 0.94, 0.97, 1), fg=C_TEXT,
+        next_btn = FlatButton(text=">", bg=(0.92, 0.94, 0.97, 1), fg=C_TEXT,
                               size_hint_x=None, width=dp(44))
+        next_btn.font_size = dp(18)
         next_btn.bind(on_release=lambda *a: self._shift(1))
         nav.add_widget(next_btn)
         root.add_widget(nav)
@@ -499,12 +527,17 @@ class MainScreen(Screen):
         self._built = True
         self._refresh_view()
 
-    def _sync_next(self, w, *_):
-        """让下一节课文字在圆角条内水平居中、垂直居中。"""
-        lbl = self.next_lbl
-        wd = max(1, w.width - dp(20))
-        lbl.text_size = (wd, dp(18))
-        lbl.pos = (w.x + dp(10), w.center_y - dp(9))
+    def _sync_next(self, lbl, *_):
+        """Label 尺寸变化时同步 text_size。
+
+        shorten=True 的 Label 若 text_size 宽度为 None，会把文字缩到
+        原始宽度并截断；这里显式给出可用宽度（减去左右 padding）。
+        """
+        try:
+            w = max(1, lbl.width - dp(24))
+            lbl.text_size = (w, None)
+        except Exception:
+            pass
 
     def _layout_week(self, *_):
         self.week.sv.pos = self.week.pos

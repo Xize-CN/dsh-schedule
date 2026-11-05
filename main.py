@@ -833,7 +833,26 @@ class ScheduleApp(App):
         清理放在保存之前：每次登录/刷新都会丢弃日期早于今天的课程实例，
         使缓存不会无限增长；今天与未来的课全部保留，不影响当前周的浏览。
         """
+        try:
+            n_raw = len((raw or {}).get("lessons") or [])
+            crashlog.write(f"fetch_schedule_full 返回 {n_raw} 条原始课程")
+        except Exception:
+            pass
+
         self.model = ScheduleModel.from_raw(raw)
+
+        # 防御：如果拉取结果为空，**不要**覆盖已有缓存。
+        # 之前的问题：某次拉取异常返回空列表，随后照样 save_cache，
+        # 把本地好数据覆盖成了空的，用户看到课表全没了。
+        if not self.model.lessons:
+            crashlog.write("警告：拉取到 0 条课程，保留旧缓存不覆盖")
+            old = ScheduleModel.load_cache()
+            if old and old.lessons:
+                crashlog.write(f"已回退到旧缓存（{len(old.lessons)} 条）")
+                self.model = old
+                return
+            crashlog.write("无可用旧缓存，保持当前空状态")
+
         try:
             removed = self.model.prune_past()
             if removed:

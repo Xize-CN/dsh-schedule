@@ -626,23 +626,23 @@ class ChaoxingClient:
         return {"curriculum": body.get("curriculum") or {},
                 "lessons": body.get("lessonArray") or []}
 
-    def fetch_schedule_full(self, refresh: bool = False,
-                            max_empty_streak: int = 8) -> dict:
+    def fetch_schedule_full(self, refresh: bool = False) -> dict:
         """全学期课表：逐周调 fetch_schedule(week) 合并同一节课的各周出现。
 
         每周响应里同一节课只会出现一次且 weeks=该周数，所以按
         (lessonId, dayOfWeek, beginNumber, length, 教室, 老师) 聚合，
         把周数压缩回 "1-16" 串；教室/老师中途变动的课会自然拆成多行。
 
-        关于「提前止损」：
-            早期版本用「连续 4 周无课就 break」，但不同学校的学期起始
-            差异很大——有的学校前 4 周（甚至更久）都没有课表数据
-            （新生军训、学期配置靠后等），会被误判为「学期结束」，
-            导致整份课表拿不到（表现为「课表全空」）。
-            现在改为：**先跳过前面的空周继续往后找**，只有连续
-            max_empty_streak 个空周才停止；且一旦已拉取到课程，
-            空周连续 2 次即认为学期末尾（后面确实没课了）。
-        结果缓存 10 分钟。
+        为什么不提前止损：
+            接口（getMyLessons）只支持按周查询，无法一次拿到全学期。
+            早期版本为省请求做了「连续 N 周无课即停」的止损，但踩过两个坑：
+              1) 有的学校学期前几周没有课表数据（新生军训等），
+                 被误判为「学期结束」，整份课表拿不到；
+              2) 学期中间的长假（国庆、寒假）会造成连续空周，
+                 之后的课程被漏掉。
+            因此现在**拉满 maxWeek，不做任何提前退出**——
+            多花几次请求（约 25 次、数秒），换取课表的完整性。
+            结果缓存 10 分钟，重复打开不会重复请求。
         """
         def _log(msg):
             try:
@@ -663,29 +663,18 @@ class ChaoxingClient:
         cur = base["curriculum"]
         max_week = min(int(cur.get("maxWeek") or 25), 30)
         merged: dict[tuple, dict] = {}
-        empty_streak = 0
         detail = []
+        failed_weeks = []
         for w in range(1, max_week + 1):
             try:
                 lessons = self.fetch_schedule(w)["lessons"]
             except Exception as e:
+                # 单周失败不中断整体，但要记录下来便于排查
                 _log(f"第{w}周请求失败: {type(e).__name__}: {e}")
                 detail.append(f"{w}:ERR")
-                empty_streak += 1
-                if empty_streak >= max_empty_streak:
-                    detail.append("BREAK")
-                    break
+                failed_weeks.append(w)
                 continue
             detail.append(f"{w}:{len(lessons)}")
-            if not lessons:
-                empty_streak += 1
-                # 已拉取到课程后，空周门槛收紧：学期末尾通常连着没课
-                limit = 2 if merged else max_empty_streak
-                if empty_streak >= limit:
-                    detail.append("BREAK")
-                    break
-                continue
-            empty_streak = 0
             for les in lessons:
                 key = (les.get("lessonId"), les.get("dayOfWeek"),
                        les.get("beginNumber"), les.get("length"),
@@ -697,7 +686,8 @@ class ChaoxingClient:
                     item = dict(les)
                     item["_weeknums"] = [w]
                     merged[key] = item
-        _log(f"逐周结果: maxWeek={max_week} {' '.join(detail)} | 合并后={len(merged)}")
+        _log(f"逐周结果(1-{max_week}): {' '.join(detail)} | 合并后={len(merged)}"
+             + (f" | 失败周={failed_weeks}" if failed_weeks else ""))
         for item in merged.values():
             item["weeks"] = compress_weeks(item.pop("_weeknums"))
         result = {"curriculum": cur, "lessons": list(merged.values())}

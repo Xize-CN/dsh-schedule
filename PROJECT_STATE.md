@@ -1,8 +1,8 @@
 # 项目状态（供新会话快速恢复上下文）
 
-> 最后更新：2026-11-05 21:55
-> 当前版本：0.9.0（测试版）
-> 最新提交：`23cc5bc`
+> 最后更新：2026-11-05 22:25
+> 当前版本：0.9.1（测试版，待出包）
+> 最新提交：`173d3c0` + 工作区未提交改动（`xuexitong_mcp/client.py` 客户端健壮性修复、`PROJECT_STATE.md`）
 
 ---
 
@@ -44,6 +44,7 @@ fonts/            Noto Sans SC（GB2312 裁剪版，2.32MB×2，SIL OFL 授权�
 | **节次表按下标对齐解析** | 各校节次配置差异大（11/12/13 节、45/50 分钟、含空项）。`parse_section_times` 会跳过空项导致下标错位，改用 `_parse_section_times_aligned` 严格对齐，空缺项用相邻节次的众数时长推算。 |
 | **清理保留本周+上周** | 按天清理会删掉本周已过的周一~周三；改为按周，保留 2 周窗口。 |
 | **拉取到 0 条不覆盖缓存** | 防止接口异常时用空数据覆盖有效课表。 |
+| **HTTP 会话必须能在真机上吃得开** | `Retry(allowed_methods=tuple)`（别用 frozenset）、base 页走 `_fetch_base_html()` 而不是裸 `get`、登录时 `cookies.set_lock(None)`。详见第四节。 |
 
 ---
 
@@ -65,32 +66,142 @@ fonts/            Noto Sans SC（GB2312 裁剪版，2.32MB×2，SIL OFL 授权�
 | `1cbb264` | 同上（彻底解决） | 改为拉满不停止 |
 | `757aff0` | 用户无法提供日志 | 新增诊断信息界面 |
 | `23cc5bc` | 登出后仍是登录态 | 未删 `session_cookies.json` |
+| 未提交 | 同学账号 25 周全 0 条 | **尚未定位**；已修复一批会让请求整体失败或误判登录态的客户端问题（见第四节） |
 
 ---
 
 ## 四、当前未解决的问题
 
-### ⚠️ 同学账号拉不到课表（进行中）
+### ⚠️ 同学账号拉不到课表（根因待验证）
 
-**现象**：他的账号在手机上 25 周全部返回 0 条，但在学习通网页端能看到课表。
+**现象**：他在手机上 25 周全部返回 0 条，但学习通网页端能看到课表。
 
-**已知信息**：
-- 他的账号：`UID=469452621`，`fid=356`（太原工业学院）
-- 你的账号：`UID=462137112`，`fid=254073`
+**账号**（`fid` 归属以本次实测为准）：
+- 我的（已实测）：`王雨泽`，`UID=469452621`，`fid=356`，重庆电子科技职业大学，
+  首周 `2026-08-31`，当前第 10 周
+- 他的：`UID=462137112`，`fid=254073`（旧记录）
 - 他的课程名带括号后缀，如「高等数学A1（理论）」「物联网工程导论（理论）」
-- 他的日志（`757aff0` 版本）：
-  ```
-  逐周结果(1-25): 全部 0 | 合并后=0
-  ```
+- 他的日志（`757aff0` 版本）：`逐周结果(1-25): 全部 0 | 合并后=0`
 
-**下一步**：`23cc5bc` 版本增加了诊断日志，装上后能看到：
-- `curriculum: maxWeek=? firstWeekDate=? 节次项数=?`
-- 接口返回是否为 JSON（非 JSON 会记录状态码和内容片段）
+> ⚠️ 2026-11-05 更正：`王雨泽 / UID=469452621 / fid=356` 经确认是**我的账号**
+> （重庆电子科技职业大学，11 门课均为通用课程，如通用英语1/高等数学1/大学体育1），
+> 不是他的。之前「用他的账号复现」的说法作废；他的 uid/fid 取自旧版日志，
+> 尚未核实。旧文档记的「太原工业学院」同样没有核实过。
 
-**可能原因（待验证）**：
-1. 他学校使用独立部署，接口路径或字段不同
-2. 他的账号学期数据异常（maxWeek 为 0 等）
-3. 某个字段缺失导致逐周请求参数不对
+**已做（客户端层修复，尚未在真机/他的账号上验证）**：修了一批会让请求整体
+失败或误判登录态的问题，理论上能解决「全 0」里很大一类：
+
+1. **`Retry(allowed_methods=frozenset(...))` 在 urllib3 上让所有 HTTPS 请求
+   直接失败**：urllib3 把 `method_whitelist` 当 tuple，赋成 frozenset 后
+   `x not in ` 抛 TypeError，又被 `Retry.increment` 吞掉。已改为 tuple。
+2. **`i.chaoxing.com/base` 的跳转链会丢 cookie**：`/base → /base?ws=1(302) →
+   i.chaoxing.com?ws=1(301) → /base?t=…(302) → 200`，301 那一跳后 cookie 不再
+   随请求发送，于是被踢回登录页，`ensure_login` 误判「未登录」→ 重登 →
+   又是同一循环。已改为 `_fetch_base_html()`：取不回含登录态的页面时改走
+   `https://i.chaoxing.com/base?t=<毫秒>` 这个确定可用的入口，并缓存结果。
+3. `cookiejar` 在多目标重定向时的锁断言 → `RuntimeError`，登录时
+   `set_lock(None)`。
+4. 诊断日志补齐：登录结果、课表接口网络异常/非 JSON/result≠1、全学期 0 条时
+   一次性打印 uid/fid/当前周/学期/逐周明细。
+
+**已完成的验证（注意范围）**：只用**我的账号**在桌面跑通——App 自己的
+`client.py` 从零登录 → 逐周拉取 → 解析：`170` 课次 / `11` 门课 / 日期
+`2026-09-16 ~ 2027-01-08`，节次表（12 项，末项为空）正确、时间无错位；
+`mcp-server/tests/run_tests.py` 全部通过。这只说明代码路径没坏，
+**不构成他的账号问题已解决的证据**。
+
+**下一步（要他的配合）**：
+1. 出 0.9.1 包给他装上，登录后进「诊断信息」，看是否出现
+   `登录: 登录成功` 和 `逐周结果(1-25): …`；
+2. 若仍是全 0，日志里现在会带
+   `curriculum: maxWeek=? firstWeekDate=? 节次项数=?` 和
+   `课表接口请求异常 / 返回非 JSON / result!=1`，直接截图即可定位卡在哪一步；
+3. 若登录就失败，说明是账号侧（需验证码、独立部署等），按屏幕上的提示处理。
+
+---
+
+### 2026-11-05 晚 诊断记录（重要，含一次错误的自我纠正）
+
+#### 已从他手机拿到的真实日志（`23cc5bc` 版本）
+
+```
+curriculum: maxWeek=25 firstWeekDate=1788105600000 schoolYear='2026'
+            semester=1 节次项数=12 当前周课程数=0 字段数=37
+逐周结果(1-25): 1:0 2:0 ... 25:0 | 合并后=0
+```
+
+**结论：`curriculum` 完全正常**（maxWeek/首周/节次都对），
+**只有 `lessonArray` 为空**。所以不是学期配置问题、不是节次解析问题、
+不是登录失败——是「接口返回了成功的空列表」。
+
+他浏览器里能看到课表，地址是：
+`https://kb.chaoxing.com/res/pc/curriculum/schedule.html?s=21bfb2406c9c5db6b7a2a941ec9479ce`
+（同一个域名 `kb.chaoxing.com`，**不是独立部署**）
+
+#### 我用他的凭据在电脑上复现时发现的矛盾
+
+请求 `POST /pc/curriculum/getMyLessons`（不带 week）返回：
+
+```
+fid          = 1969    ← 当前单位（lessonLength=0，没课）
+userFid      = 356     ← 用户真实学校（有课）
+lessonLength = 170     ← 服务端说「有 170 节课」
+lessonArray  = []      ← 但数组是空的
+schools      = []      ← 单位列表也为空
+```
+
+**`lessonLength=170` 与 `lessonArray=[]` 矛盾**，说明数据是存在的，
+只是这个单位（`fid=1969`）下没返回。
+
+而早前（同日）同样请求返回的是 `fid=356`、`lessonLength=170`、170 条课程，
+即**服务端的「当前单位」在两个值之间切换过**。
+
+#### 已尝试且全部无效的方案（不要重复）
+
+| 尝试 | 结果 |
+|---|---|
+| `POST {"week": N}` | 0 条 |
+| `GET ?curTime=<ts>` | 0 条 |
+| `GET/POST + kd_fidenc=BBFC81F40F0DCF76` | 切到 `fid=1969`，0 条 |
+| `POST {"fid": 356}` / `userFid` / `fidenc` / `schoolFid` / `curFid` | 均无效，返回仍是 `fid=1969` |
+| 清除 cookie 重新登录 | `fid` 仍是 1969，`userFid=356` |
+| 先访问 `schedule.html` 再请求 | 0 条 |
+| `/curriculum/getOtherLessons` | `result=0 非法请求,参数不能为空` |
+
+#### 从 `schedule.pc.js`（92KB，已下载到 `D:\dsh-work\adb-tmp\`）读到的协议
+
+1. **请求只带两个参数**：
+   ```javascript
+   url = '/pc/curriculum/getMyLessons'
+   requestParam.curTime = new Date().getTime();
+   if (week) { requestParam.week = week; }
+   ```
+   **没有 `kd_fidenc`** —— 那个参数只用于「切换单位」后改 URL 重新加载页面。
+
+2. **`kd_fidenc` 的来源**：服务端下发的单位列表里的字段
+   （`val.kd_fidenc` / `item.kd_fidenc`），不是前端计算的。
+
+3. **另一条路径**：若 URL 里含 `curriculumUuid=`，则改走
+   `/curriculum/getOtherLessons`（共享课表/他人转发）。
+
+#### 下一步唯一有效的方法
+
+**不要再穷举参数**。需要让他在浏览器里拿到真实请求：
+
+F12 → Network → 筛选 `getMyLessons` → 点开那条请求，记录：
+- **Request URL**（含全部 query）
+- **Request Method**
+- **请求体（Payload / Form Data）**
+- **Response 前 200 字符**
+
+有了这四项就能确定差异。若他是通过「切换单位」进入的，
+那 URL 上会带 `kd_fidenc=<真实学校的值>`，那个值才是关键。
+
+#### 关于「凭据管理器里是谁的账号」
+
+凭据管理器里 `TARGET_PHONE` 存的是我的手机号，登录返回
+`pupd=469452621 / userName=王雨泽 / fid=356` —— **这是我的账号**。
+诊断期间曾误判为「凭据被换成了他的账号」，已作废。
 
 ---
 
@@ -148,6 +259,27 @@ adb install -r <apk>
 | `登录前已清除旧 cookie 文件` | 登录清理逻辑执行了 |
 | `登出：已删除 session_cookies.json` | 登出清理执行了 |
 | `跳过越界课程: begin=N` | 节次表不够长 |
+| `登录: 登录成功 / 未登录...` | 每次登录的结果（新增） |
+| `课表接口请求异常 (week=N): ...` | 网络层失败（重定向过多、连接重置，新增） |
+| `警告：全学期一条课都没拉到 \| uid=... fid=...` | 账号/学校侧问题的完整上下文（新增） |
+
+### 桌面复现脚本
+
+`D:\dsh-work\tmp-diag2\e2e.py`：用 App 自己的 `client.py` 从零登录 →
+拉全学期 → 解析。凭据从 `D:\dsh-work\mcp-server\config.json` 读，只注入内存。
+运行前需要：
+
+```powershell
+$sp='C:\Users\Xi\AppData\Local\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\site-packages'
+$env:PYTHONPATH="D:\dsh-work\app;$sp;$sp\win32;$sp\win32\lib;$sp\pywin32_system32"
+python -X utf8 D:\dsh-work\tmp-diag2\e2e.py
+```
+
+协议层单测（保持全绿）：
+
+```powershell
+python -X utf8 D:\dsh-work\mcp-server\tests\run_tests.py
+```
 
 ---
 
@@ -155,9 +287,26 @@ adb install -r <apk>
 
 **本地测试用的凭据**存于 Windows 凭据管理器：
 - 目标名：`xuexitong:phone`、`xuexitong:password`
+- 注意：两个条目的**用户名都是 `xuexitong`**，手机号在 `xuexitong:phone`
+  的**密码字段**里（用 `Get-StoredCredential` 读出来的 UserName 是错的）
 
 读取工具原本是 `manage_credentials.py`（**已删除**），
 备份在：`D:\dsh-work\backup\before-cleanup-20261105-211239\pc-subscription\manage_credentials.py`
+
+### MCP 服务器（开发工具，非 App 依赖）
+
+`D:\Downloads\Xuexitong-mcp` 在清理时被清空（只剩空目录），已从备份恢复到
+`D:\dsh-work\mcp-server\`，并同步到 DSH 的 `C:\Users\Xi\.dsh\mcp-center.json`：
+
+- `cwd` 指向 `D:\dsh-work\mcp-server`
+- `PYTHONPATH` 包含 Store Python 的 local-packages（mcp、requests、pywin32
+  装在那里，Store 版 Python 默认不加载）
+- 凭据放在 `D:\dsh-work\mcp-server\config.json`（不进 git）
+
+**该 MCP 服务器在本会话里未真正连上**（工具仍报「未提供凭据」），所以本次
+排查全部走上面的 e2e 脚本；下次会话如要改用 MCP 工具，先确认 DSH 已重启并
+加载新配置。`mcp-center.json` 原始备份：`D:\dsh-work\backup\mcp-center.json.bak`
+
 
 ### 备份位置
 
@@ -187,3 +336,70 @@ adb install -r <apk>
 3. **不能用 `yes | buildozer`**，`yes` 不退出会导致任务卡到超时，且吞掉退出码
 4. **YAML 里 heredoc 必须注意缩进**，`#!/bin/bash` 顶格会破坏块结构
 5. **python-for-android 不自动解析纯 Python 依赖**，每个包都要显式列在 `requirements`
+
+---
+
+## 十、排查方法论（血泪教训）
+
+这台机器上排查问题时，下面几条是反复踩过后总结出来的，下次直接照做：
+
+### 1. 先读源码，再猜行为
+
+buildozer 的 SDK 路径问题花了 4 轮才解决，前 3 轮都在按「常见做法」设环境变量。
+第 4 轮下载 buildozer 源码一看，`android_sdk_dir` 属性两行就定位了：
+
+```python
+d = config.getdefault('app', 'android.sdk_path', '')
+if d: return realpath(d)
+return join(global_platform_dir, 'android-sdk')   # 从不读环境变量
+```
+
+**结论：工具行为不符预期时，直接读它的源码，不要试。**
+
+### 2. 拿数据要用「能证明」的方式，不要穷举参数
+
+同学账号问题在后期演变成穷举 `curTime`/`kd_fidenc`/`fid`/`userFid` 等参数，
+6 轮全部无效。正确做法是第一轮就要求用户提供浏览器里**真实请求**的：
+URL、方法、请求体、响应片段。
+
+**穷举参数是在猜协议；读 JS / 看真实请求是在读协议。后者才有效。**
+
+### 3. 手机端日志：adb 读私有目录，别指望 logcat
+
+这台测试机（Redmi，小米 HyperOS）的 logcat 输出极不完整，
+`adb logcat` 几乎抓不到 App 的内容。但：
+
+```powershell
+adb shell run-as cn.xize.schedule cat files/crash.log
+adb shell run-as cn.xize.schedule cat files/session_cookies.json
+```
+
+可以完整读取应用私有目录 —— **这比 logcat 有效得多**。
+
+注意：`$adb shell` 时 PowerShell 会解析 `$`，含 `$` 的命令要单引号或转义。
+
+### 4. `crash.log 不存在` 是有力证据
+
+闪退排查早期，「crash.log 根本不存在」这一条直接证明 **Python 代码一行都没执行到**，
+把方向从「日志钩子」转到「依赖缺失」，随后发现 KivyMD 依赖未打包。
+
+**文件系统的"不存在"往往比日志内容更有信息量。**
+
+### 5. adb 在沙箱里要指定临时目录
+
+```powershell
+$env:TMP = 'D:\dsh-work\adb-tmp'; $env:TEMP = 'D:\dsh-work\adb-tmp'
+adb start-server
+```
+
+否则报 `cannot open ...\Temp\adb.log: Permission denied`。
+
+### 6. 改工作流前先在本地验 YAML
+
+`Invalid workflow file` 完全可以在本地发现：
+
+```powershell
+python -c "import yaml; yaml.safe_load(open('.github/workflows/build-apk.yml',encoding='utf-8'))"
+```
+
+不要用 GitHub Actions 的运行时间当测试环境。

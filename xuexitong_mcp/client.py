@@ -34,6 +34,9 @@ LOGIN_STATE_TTL = 300.0   # 登录探测结果缓存 5 分钟，减少每工具�
 COURSES_CACHE_TTL = 300.0  # 课程列表缓存 5 分钟（同一对话内反复查课名免重复拉全页）
 HOMEWORK_CACHE_TTL = 120.0  # 单课作业列表缓存 2 分钟（截止看板会连查多课，重复调用免重拉）
 SCHEDULE_FULL_TTL = 600.0   # 全学期课表（逐周合并）缓存 10 分钟（一次要拉 ~20 周数据）
+HOME_URL = "https://i.chaoxing.com"
+BASE_FALLBACK = HOME_URL + "/base?t="   # /base?ws=1 的 301 会丢掉 cookie，见 _fetch_base_html
+MAX_REDIRECTS = 30
 _TZ_CN = timezone(timedelta(hours=8))  # 学习通时间戳均为北京时间
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -56,6 +59,35 @@ URL_PAN_LIST = "https://pan-yz.cldisk.com/opt/listres"
 URL_ANTISPIDER = "https://mooc1.chaoxing.com/antispiderShowVerify.ac"
 
 LOGIN_MARKERS = ("passport2.chaoxing.com/login", "用户登录")
+
+
+def _is_android() -> bool:
+    return "ANDROID_ARGUMENT" in os.environ or "ANDROID_PRIVATE" in os.environ
+
+
+def _android_data_dir() -> str | None:
+    """Android 上第一个可写的应用私有目录；桌面或全部失败返回 None。"""
+    if not _is_android():
+        return None
+    cands = []
+    for key in ("ANDROID_PRIVATE", "ANDROID_APP_PATH"):
+        v = os.environ.get(key)
+        if v:
+            cands.append(v)
+    app = os.environ.get("ANDROID_APP_PATH")
+    if app:
+        cands.append(os.path.join(app, "files"))
+    for c in cands:
+        try:
+            os.makedirs(c, exist_ok=True)
+            probe = os.path.join(c, ".write_probe")
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+            return c
+        except Exception:
+            continue
+    return None
 
 
 # ---------------------------------------------------------------- 纯函数（可独立单测）
@@ -409,6 +441,12 @@ class ChaoxingClient:
             config_dir = next(
                 (d for d in (root_dir, pkg_dir)
                  if os.path.exists(os.path.join(d, "config.json"))), root_dir)
+            # Android 上包目录在 APK 内、只读且肯定没有 config.json，
+            # 上面的探测必然落到 root_dir（同样是只读的 APK 内路径）。
+            # 必须改用可写的私有目录存 session_cookies.json，否则
+            # _save_cookies 的异常被吞掉，登录态无法持久化。
+            if _is_android():
+                config_dir = _android_data_dir() or config_dir
         self.config_dir = config_dir
         self.config_file = os.path.join(self.config_dir, "config.json")
         self.cookie_file = os.path.join(self.config_dir, "session_cookies.json")
@@ -422,6 +460,7 @@ class ChaoxingClient:
         self._hw_cache: dict[tuple, tuple[float, dict]] = {}  # (courseid, clazzid) → (时刻, 数据)
         self._sched_full_cache: dict | None = None
         self._sched_full_cache_at = 0.0
+        self._base_html_cache: str | None = None
         self.session = self._build_session()
 
     # ---------------- 会话与登录 ----------------
@@ -430,9 +469,13 @@ class ChaoxingClient:
         """带 UA、重试策略与本地 cookie 的会话。"""
         s = requests.Session()
         s.headers.update({"User-Agent": UA})
+        s.max_redirects = MAX_REDIRECTS
+        # 用 tuple 而不是 frozenset：urllib3 老版本里 retries.method_whitelist
+        # 是 tuple，赋成 set 会让 `x not in ` 抛 TypeError，该判断又被
+        # Retry.increment 吞掉，最终所有 HTTPS 请求（登录、课表）直接失败。
         retry = Retry(total=2, backoff_factor=0.5,
                       status_forcelist=(429, 502, 503, 504),
-                      allowed_methods=frozenset(["GET", "POST"]))
+                      allowed_methods=("GET", "POST"))
         adapter = HTTPAdapter(max_retries=retry)
         s.mount("https://", adapter)
         s.mount("http://", adapter)
@@ -484,6 +527,12 @@ class ChaoxingClient:
             self.session.cookies.clear()
         except Exception:
             pass
+        # 多个重定向目标各自带 Set-Cookie：开了 cookiejar 线程锁后，
+        # 并行重定向时的双重检查锁断言会抛 RuntimeError，这里关掉。
+        try:
+            self.session.cookies.set_lock(None)
+        except Exception:
+            pass
         r = self.session.post(
             URL_LOGIN,
             data={
@@ -505,6 +554,7 @@ class ChaoxingClient:
             msg = body.get("msg2") or ("登录成功" if ok else "登录失败(账号密码错误或需验证码)")
         except Exception:
             ok, msg = False, "登录响应异常: " + r.text[:120]
+        self._log(f"登录: {msg}")
         if ok:
             self._save_cookies()
             self._login_checked_at = time.time()
@@ -514,19 +564,50 @@ class ChaoxingClient:
         """cookie 有效则直接用；否则用已配置凭据登录。force=True 跳过探测缓存。"""
         if not force and time.time() - self._login_checked_at < LOGIN_STATE_TTL:
             return AuthResult(True, "cookie 有效")
-        try:
-            r = self.session.get(URL_BASE, timeout=self.timeout)
-            if not any(marker in r.url or marker in r.text for marker in LOGIN_MARKERS):
-                self._login_checked_at = time.time()
-                self._base_html = r.text   # fetch_courses 要用 fid，别二次请求同页
-                return AuthResult(True, "cookie 有效")
-        except Exception:
-            pass
+        html = self._fetch_base_html()
+        if html is not None and not any(m in html for m in LOGIN_MARKERS):
+            self._login_checked_at = time.time()
+            self._base_html = html      # fetch_courses / fetch_profile 要用 fid，别二次请求同页
+            return AuthResult(True, "cookie 有效")
         res = self.login()
         if res.ok:
             return res
         return AuthResult(False, "未登录且自动登录失败：" + res.msg +
                                 "（请调用 login 工具或检查 config.json）")
+
+    def _fetch_base_html(self) -> str | None:
+        """带登录态的 i.chaoxing.com/base 页面 HTML；拿不到返回 None。
+
+        为什么不直接 self.get(URL_BASE)：未登录时这条跳转链是
+            /base → /base?ws=1(302) → i.chaoxing.com?ws=1(301) → /base?t=…(302) → 200
+        其中 301 一跳会把 cookie 丢掉（CookieJar 在重定向间不保留非 domain
+        cookie），登录后的浏览器拿到的是同样的无限跳转——requests 跑满 30
+        次后抛 TooManyRedirects。这里改按段处理：取回的页面若是登录页
+        （或跳转链走不通），就换 HOME 域 /base?t=时间戳 这一已知可用入口
+        重试一次。
+        """
+        if self._base_html_cache:
+            return self._base_html_cache
+        url = URL_BASE
+        for attempt in range(2):
+            try:
+                r = self.session.get(url, timeout=self.timeout)
+            except Exception as e:
+                if "TooManyRedirects" not in type(e).__name__:
+                    return None
+                r = None
+            if r is not None:
+                html = r.text or ""
+                if "passport2." not in (r.url or "") \
+                        and not self._looks_like_login_page(html):
+                    self._base_html_cache = html
+                    return html
+            url = BASE_FALLBACK + str(int(time.time() * 1000))
+        return None
+
+    @staticmethod
+    def _looks_like_login_page(html: str) -> bool:
+        return bool(html) and all(m in html for m in LOGIN_MARKERS)
 
     # ---------------- HTTP（登录态失效自动重登一次） ----------------
 
@@ -551,6 +632,15 @@ class ChaoxingClient:
 
     # ---------------- 数据接口（返回结构化数据） ----------------
 
+    @staticmethod
+    def _log(msg: str) -> None:
+        """写一行诊断日志；crashlog 不可用（桌面直接调用）时静默跳过。"""
+        try:
+            import crashlog
+            crashlog.write(msg)
+        except Exception:
+            pass
+
     def fetch_courses(self, refresh: bool = False) -> list[dict]:
         """我学的课程列表（带 5 分钟缓存；refresh=True 强制重新拉取）。"""
         now = time.time()
@@ -558,7 +648,7 @@ class ChaoxingClient:
                 and now - self._courses_cache_at < COURSES_CACHE_TTL):
             return self._courses_cache
         # 复用登录探测拉过的 /base 页取 fid——同一条命令别对同一 URL 请求两次
-        base = getattr(self, "_base_html", None) or self.get(URL_BASE).text
+        base = self._base_html or self._fetch_base_html() or ""
         m = (re.search(r'"fid"\s*:\s*"?(\d+)"?', base)
              or re.search(r"var fid = '(\d+)'", base))
         fid = m.group(1) if m else "427"
@@ -597,7 +687,7 @@ class ChaoxingClient:
 
     def fetch_profile(self) -> dict:
         """个人资料：姓名/学校/uid/fid/学期信息。"""
-        base = self.get(URL_BASE).text
+        base = self._fetch_base_html() or ""
         name = (re.search(r'aria-label="账号：([^"<]{1,20})"', base)
                 or re.search(r"账号：([^<\s]{1,20})", base))
         school = re.search(r'id="siteName"[^>]*title="([^"]+)"', base)
@@ -611,8 +701,16 @@ class ChaoxingClient:
             "fid": fid.group(1) if fid else "?",
         }
         try:
-            cur = self.post(URL_SCHEDULE, data={}).json().get("data", {}).get("curriculum") or {}
-            if cur.get("userName"):
+            body = self.post(URL_SCHEDULE, data={}).json().get("data") or {}
+            cur = body.get("curriculum") or {}
+            # uid/fid 以课表接口的 curriculum.puid/fid 为准：它是纯数字字段，
+            # 而 /base 页面上的正则可能抓到别处的 fid（如路由配置）。
+            if cur.get("puid"):
+                profile["uid"] = str(cur["puid"])
+            if cur.get("fid"):
+                profile["fid"] = str(cur["fid"])
+            # userName 未必有值，不能拿它当「学期信息是否可用」的开关
+            if cur.get("schoolYear"):
                 profile["schoolYear"] = cur.get("schoolYear")
                 profile["semester"] = cur.get("semester")
         except Exception:
@@ -630,29 +728,28 @@ class ChaoxingClient:
         字段（首周日期）可交叉验证。
         """
         data = {"week": week} if week else {}
-        resp = self.post(URL_SCHEDULE, data=data)
+        try:
+            resp = self.post(URL_SCHEDULE, data=data)
+        except Exception as e:
+            # 网络层失败（重定向过多 / 连接被重置等）也要落日志，
+            # 否则用户只看到「拉不到课表」而没有任何线索。
+            self._log(f"课表接口请求异常 (week={week}): "
+                      f"{type(e).__name__}: {str(e)[:160]}")
+            raise
         try:
             j = resp.json()
         except Exception:
             # 返回的不是 JSON（通常是登录失效后返回的 HTML 登录页），
             # 记录状态码与内容开头，便于判断是「登录失效」还是「接口异常」。
-            try:
-                import crashlog
-                snippet = (resp.text or "")[:200].replace("\n", " ")
-                crashlog.write(
-                    f"课表接口返回非 JSON (week={week}, "
-                    f"status={getattr(resp, 'status_code', '?')}, "
-                    f"url={(getattr(resp, 'url', '') or '')[:120]}): {snippet}")
-            except Exception:
-                pass
+            snippet = (resp.text or "")[:200].replace("\n", " ")
+            self._log(
+                f"课表接口返回非 JSON (week={week}, "
+                f"status={getattr(resp, 'status_code', '?')}, "
+                f"url={(getattr(resp, 'url', '') or '')[:120]}): {snippet}")
             raise
         if j.get("result") != 1:
-            try:
-                import crashlog
-                crashlog.write(f"课表接口 result!=1 (week={week}): "
-                               f"result={j.get('result')!r} msg={j.get('msg')!r}")
-            except Exception:
-                pass
+            self._log(f"课表接口 result!=1 (week={week}): "
+                      f"result={j.get('result')!r} msg={j.get('msg')!r}")
             raise RuntimeError("课表接口返回失败: " + str(j.get("msg")))
         body = j.get("data") or {}
         return {"curriculum": body.get("curriculum") or {},
@@ -677,11 +774,7 @@ class ChaoxingClient:
             结果缓存 10 分钟，重复打开不会重复请求。
         """
         def _log(msg):
-            try:
-                import crashlog
-                crashlog.write(msg)
-            except Exception:
-                pass
+            self._log(msg)
 
         now = time.time()
         if not refresh and self._sched_full_cache is not None \
@@ -742,6 +835,14 @@ class ChaoxingClient:
                     merged[key] = item
         _log(f"逐周结果(1-{max_week}): {' '.join(detail)} | 合并后={len(merged)}"
              + (f" | 失败周={failed_weeks}" if failed_weeks else ""))
+        if not merged:
+            # 全学期 0 条：多半是账号/学校侧问题（学期未排课、接口字段不同），
+            # 把能确认的上下文一次写全，让用户截图诊断信息即可定位。
+            _log("警告：全学期一条课都没拉到 | uid={} fid={} 当前周={} "
+                 "schoolYear={} semester={} 逐周={}".format(
+                     cur.get("puid"), cur.get("fid"), cur.get("currentWeek"),
+                     cur.get("schoolYear"), cur.get("semester"),
+                     " ".join(detail)))
         for item in merged.values():
             item["weeks"] = compress_weeks(item.pop("_weeknums"))
         result = {"curriculum": cur, "lessons": list(merged.values())}

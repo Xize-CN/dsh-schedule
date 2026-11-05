@@ -36,6 +36,17 @@ android.minapi = 21
 android.ndk_api = 21
 android.build_tools_version = 33.0.2
 
+# 关键：buildozer **不读取** ANDROID_HOME / ANDROIDSDK 环境变量，
+# 它只看 android.sdk_path 这一项（见 buildozer/targets/android.py 的
+# android_sdk_dir 属性）。不设置时默认用
+# ~/.buildozer/android/platform/android-sdk。
+#
+# GitHub Actions 的 ubuntu-22.04 runner 预装了完整 Android SDK，
+# 指向它可省去约 1GB 重复下载，并避免自建空目录导致
+# "build-tools folder not found" / "Aidl not found"。
+# 该值由 workflow 在构建前用 sed 写入（本地构建时保持注释状态）。
+# android.sdk_path = /usr/local/lib/android/sdk
+
 # 联网（登录学习通）+ 网络状态检测
 android.permissions = INTERNET, ACCESS_NETWORK_STATE
 

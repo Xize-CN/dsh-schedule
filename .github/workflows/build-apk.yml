@@ -62,48 +62,66 @@ jobs:
           buildozer --version
           python3 -c "import cython; print('cython', cython.__version__)" || echo "cython 后续由 buildozer 自动安装"
 
-      - name: 准备 Android SDK 许可（使用 runner 预装 SDK）
-        # 前几轮反复失败在同一处：
-        #   "# Android SDK found at ~/.buildozer/android/platform/android-sdk"
-        #   "# sdkmanager ... does not exist"
+      - name: 配置 Android SDK（写入 buildozer.spec）
+        # 这是几次失败后的最终结论。
         #
-        # 根因是我自己造成的：之前的步骤先 rm -rf 删掉 SDK，
-        # 紧接着 mkdir -p "$SDK/licenses" 又把它建了回来（里面只有 licenses/），
-        # 再把 ANDROID_HOME 指向它。buildozer 见目录存在就判定“已安装”，
-        # 跳过下载，随后自然找不到 sdkmanager。
+        # buildozer 的 SDK 路径**只**由 buildozer.spec 的 android.sdk_path 决定：
+        #   # buildozer/targets/android.py
+        #   def android_sdk_dir(self):
+        #       d = config.getdefault('app', 'android.sdk_path', '')
+        #       if d: return realpath(d)
+        #       return join(global_platform_dir, 'android-sdk')   # 默认 ~/.buildozer/...
         #
-        # 现在的做法是反过来：**完全不去碰 ~/.buildozer 下的 SDK 目录**，
-        # 改用 GitHub runner 预装的完整 Android SDK
-        # （/usr/local/lib/android/sdk，含 sdkmanager、build-tools、platform-tools），
-        # 只需把许可写进它的 licenses 目录，即可无人值守安装缺失组件。
+        # 它**不读** ANDROID_HOME / ANDROID_SDK_ROOT / ANDROIDSDK 环境变量。
+        # 之前几轮我一直设环境变量，所以始终无效，buildozer 仍去
+        # ~/.buildozer/android/platform/android-sdk 找 build-tools，
+        # 于是报 "build-tools folder not found" → "Aidl not found"。
+        #
+        # 这里改为：直接把 runner 预装的 SDK 路径写进 spec。
+        # runner 的 /usr/local/lib/android/sdk 含 sdkmanager、build-tools、
+        # platform-tools，只缺许可证接受；许可已预写，sdkmanager 会自动
+        # 补装缺失的 build-tools 33.0.2。
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ] && [ ! -x "$SDK/tools/bin/sdkmanager" ]; then
-            echo "runner 预装 SDK 不可用（$SDK），回退到 buildozer 自行下载" >&2
+          echo "使用 runner 预装 SDK: $SDK"
+
+          if [ ! -d "$SDK" ]; then
+            echo "错误：预装 SDK 不存在（$SDK）" >&2
             exit 1
           fi
-          echo "使用预装 SDK: $SDK"
-          ls "$SDK"
+          if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ] && [ ! -x "$SDK/tools/bin/sdkmanager" ]; then
+            echo "错误：SDK 内未找到 sdkmanager" >&2
+            ls -la "$SDK" >&2
+            exit 1
+          fi
 
+          # 预写许可，使 sdkmanager 无需交互即可安装 build-tools
           mkdir -p "$SDK/licenses"
           printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b9409646a918e30573bab4c9c91346d8abd\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK/licenses/android-sdk-license"
           printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n' > "$SDK/licenses/android-sdk-preview-license"
-          echo "许可已写入 $SDK/licenses/"
 
-          # 确保后续步骤使用同一个 SDK
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          # buildozer 也会读 ANDROIDSDK，一并指定，避免它去 ~/.buildozer 下载
-          echo "ANDROIDSDK=$SDK" >> "$GITHUB_ENV"
+          # 写入 spec —— 这才是 buildozer 真正读取的地方
+          if grep -q '^android.sdk_path' buildozer.spec; then
+            sed -i "s|^android.sdk_path.*|android.sdk_path = $SDK|" buildozer.spec
+          else
+            sed -i "/^android.archs/i android.sdk_path = $SDK" buildozer.spec
+          fi
+          echo "--- spec 中的 Android 配置 ---"
+          grep -E '^android\.' buildozer.spec
 
-      - name: 确认环境变量已生效
+      - name: 确认 sdkmanager 可用
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
-          echo "ANDROIDSDK=$ANDROIDSDK"
-          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            && echo "sdkmanager 存在" \
-            || echo "sdkmanager 不在 cmdline-tools/latest，检查其他位置"
+          SDK=$(grep '^android.sdk_path' buildozer.spec | sed 's/.*= *//')
+          echo "spec 写入的 SDK 路径: $SDK"
+          SM=""
+          for c in "$SDK/cmdline-tools/latest/bin/sdkmanager" "$SDK/tools/bin/sdkmanager"; do
+            [ -x "$c" ] && SM="$c" && break
+          done
+          if [ -z "$SM" ]; then echo "错误：找不到 sdkmanager" >&2; exit 1; fi
+          echo "sdkmanager: $SM"
+          "$SM" --version 2>&1 | tail -3
+          echo "--- 已安装的 build-tools ---"
+          ls "$SDK/build-tools" 2>/dev/null || echo "(无 build-tools，将由构建过程安装)"
 
       - name: 构建 debug APK
         # 不再使用 `yes`：

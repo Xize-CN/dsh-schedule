@@ -455,13 +455,27 @@ class MainScreen(Screen):
         root = BoxLayout(orientation="vertical")
 
         # 顶部
-        top = BoxLayout(size_hint_y=None, height=dp(52),
-                        padding=(dp(14), 0), spacing=dp(6))
-        top.add_widget(label("我的课表", size=18, bold=True))
-        self.sync_btn = Button(text="刷新", size_hint_x=None, width=dp(64),
-                               font_size=dp(13), background_normal="",
+        # 标题要"真正居中于整行"，而不是居中于(整行 - 刷新按钮)。
+        # BoxLayout 会把标题挤到左侧，所以用 FloatLayout 覆盖定位：
+        # 标题横跨整行居中，刷新按钮浮在右端，二者互不影响。
+        top = FloatLayout(size_hint_y=None, height=dp(52))
+        title_lbl = label("我的课表", size=18, bold=True, halign="center")
+        title_lbl.size_hint = (1, None)
+        title_lbl.height = dp(28)
+        title_lbl.pos_hint = {"center_x": 0.5, "center_y": 0.5}
+
+        def _fix_title_width(*_):
+            # 给标题留出左右各 70dp（避开刷新按钮），保证文字不会被挤到换行
+            title_lbl.text_size = (max(dp(80), top.width - dp(140)), None)
+        top.bind(size=_fix_title_width, width=_fix_title_width)
+        top.add_widget(title_lbl)
+
+        self.sync_btn = Button(text="刷新", size_hint=(None, None),
+                               size=(dp(60), dp(32)), font_size=dp(13),
+                               background_normal="",
                                background_color=(0.26, 0.53, 0.96, 0.12),
                                color=C_ACCENT)
+        self.sync_btn.pos_hint = {"right": 0.96, "center_y": 0.5}
         self.sync_btn.bind(on_release=lambda *a: self.do_sync())
         top.add_widget(self.sync_btn)
         root.add_widget(top)

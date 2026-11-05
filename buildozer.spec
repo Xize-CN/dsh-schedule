@@ -1,8 +1,16 @@
 [app]
 # ---------------------------- 基本信息
 title = 学习通课表
-package.name = xuexitongapp
-package.domain = org.example
+
+# 包名 = package.domain + "." + package.name
+# 最终为 cn.xize.schedule
+# （原来是 org.example 占位符，属 Android 官方示例保留域名，
+#   可能与其他示例应用冲突，改为自己的域名）
+package.name = schedule
+package.domain = cn.xize
+
+# 版本：分发给测试者时便于区分批次
+version = 0.9.0
 
 # 入口目录（相对本文件）
 source.dir = .
@@ -17,8 +25,6 @@ source.include_patterns = fonts/*.ttf,fonts/*.otf,fonts/OFL.txt
 # 排除开发期文件，减小包体
 source.exclude_dirs = __pycache__, .git, tests, _fonttmp, .venv, bin, .buildozer
 source.exclude_patterns = *.pyc, shot*.png, _shot.py, _fonttmp
-
-version = 1.0.0
 
 # ---------------------------- 依赖
 #

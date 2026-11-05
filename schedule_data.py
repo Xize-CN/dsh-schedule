@@ -275,21 +275,22 @@ class ScheduleModel:
             sec, d.get("school_year") or "",
         )
 
-    def prune_past(self, today: date | None = None) -> int:
-        """丢弃「本周之前」的课程实例，返回删除条数。
+    def prune_past(self, today: date | None = None, keep_weeks: int = 2) -> int:
+        """丢弃「较早周次」的课程实例，返回删除条数。
 
         按**整周**判断，而不是按天：
-        只删除日期早于「本周周一」的实例，因此本周一到周日
-        （包括已经过去的周一、周二…）**全部保留**，本周视图始终完整。
-        上一周及更早的课才会被清理。
+        * 本周（周一~周日）全部保留，包括已经过去的周一、周二…
+        * 再往前保留 keep_weeks - 1 周（默认共保留 2 周：本周 + 上周），
+          方便回看刚上过的课
+        * 更早的周次被清理，避免缓存无限增长
 
-        这样在"查看上周"时仍能看到上周课表，而更早的周次则不再占用缓存。
-        如需连上周一起清理，可传入 today 后自行调整 cutoff。
+        keep_weeks=1 时等价于「只保留本周」。
         """
         t = today or date.today()
-        # 本周周一；若模型知道学期首周，用它推算，否则按自然周
         this_monday = t - timedelta(days=t.weekday())
-        keep = [x for x in self.lessons if x.day >= this_monday]
+        # 保留窗口的起始周一：keep_weeks=2 -> 上周一
+        cutoff = this_monday - timedelta(weeks=max(0, keep_weeks - 1))
+        keep = [x for x in self.lessons if x.day >= cutoff]
         removed = len(self.lessons) - len(keep)
         if removed > 0:
             self.lessons = keep

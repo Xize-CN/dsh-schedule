@@ -589,16 +589,6 @@ class MainScreen(Screen):
         self.sync_btn.bind(on_release=lambda *a: self.do_sync())
         top.add_widget(self.sync_btn)
 
-        # 登出按钮放在左侧，与右侧刷新对称
-        self.logout_btn = Button(text="登出", size_hint=(None, None),
-                                 size=(dp(60), dp(32)), font_size=dp(13),
-                                 background_normal="",
-                                 background_color=(0.93, 0.93, 0.95, 1),
-                                 color=(0.42, 0.45, 0.52, 1))
-        self.logout_btn.pos_hint = {"x": 0.04, "center_y": 0.5}
-        self.logout_btn.bind(on_release=lambda *a: self.do_logout())
-        top.add_widget(self.logout_btn)
-
         root.add_widget(top)
 
         # 下一节课条
@@ -721,51 +711,6 @@ class MainScreen(Screen):
             self._refresh_view()
         self.toast("已更新" if ok else f"同步失败: {msg}")
 
-    def do_logout(self):
-        """登出前二次确认，避免误触丢课表。"""
-        content = BoxLayout(orientation="vertical", padding=dp(8), spacing=dp(6))
-        content.add_widget(label("确定要登出吗？", size=15, bold=True,
-                                 halign="center", size_hint_y=None, height=dp(28)))
-        content.add_widget(label(
-            "登出会清除本机的登录状态和已缓存的课表。\n"
-            "重新登录后可再次获取，但离线时将无法查看。",
-            size=11, color=C_SUB, halign="center", valign="top",
-            size_hint_y=None, height=dp(40)))
-
-        try:
-            from kivy.uix.popup import Popup
-            btns = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-            cancel = FlatButton(text="取消", bg=(0.92, 0.93, 0.95, 1),
-                                fg=C_TEXT)
-            okb = FlatButton(text="确定登出", bg=(0.91, 0.34, 0.35, 1))
-            btns.add_widget(cancel)
-            btns.add_widget(okb)
-            content.add_widget(btns)
-
-            popup = Popup(title="", content=content, size_hint=(0.86, None),
-                          height=dp(180), auto_dismiss=False,
-                          separator_color=(0.9, 0.9, 0.92, 1))
-            cancel.bind(on_release=lambda *a: popup.dismiss())
-            okb.bind(on_release=lambda *a: (popup.dismiss(), self._logout_now()))
-            popup.open()
-        except Exception:
-            crashlog.write("登出弹窗失败:\n" + traceback.format_exc())
-            self._logout_now()
-
-    def _logout_now(self):
-        try:
-            Session.clear()
-        except Exception:
-            crashlog.write("清除会话失败:\n" + traceback.format_exc())
-        try:
-            # 同时删掉课表缓存，避免登出后仍能看到上一个人的课表
-            from schedule_data import _cache_file
-            p = _cache_file()
-            if os.path.exists(p):
-                os.remove(p)
-        except Exception:
-            crashlog.write("清除课表缓存失败:\n" + traceback.format_exc())
-        App.get_running_app().logout_reset()
 
     def toast(self, text):
         crashlog.write(f"[toast] {text}")
@@ -830,28 +775,6 @@ class ScheduleApp(App):
         self.sm.clear_widgets()
         self.sm.add_widget(self._main)
         self._main.build_ui()
-
-    def logout_reset(self):
-        """登出后清空内存状态并回到登录页。
-
-        需要重建 MainScreen，否则旧的课表控件仍留在内存里，
-        下次登录会看到残留数据；同时释放 network client，
-        使下一次登录使用全新的会话（不带旧 cookie）。
-        """
-        self.model = None
-        self._client = None
-        self._main = None
-        if self._login is not None:
-            # 清空输入框与提示，避免残留上一个人的手机号
-            try:
-                self._login.phone.text = ""
-                self._login.pwd.text = ""
-                self._login.tip.text = ""
-                self._login.btn.disabled = False
-                self._login.btn.text = "登 录"
-            except Exception:
-                pass
-        self.goto_login()
 
     def _client_get(self):
         if self._client is None:

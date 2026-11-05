@@ -184,17 +184,33 @@ class ScheduleModel:
     def from_raw(raw: dict) -> "ScheduleModel":
         """从 xuexitong_mcp 的 fetch_schedule_full 返回值构建。"""
         sys.path.insert(0, _project_root())
-        from xuexitong_mcp.client import (parse_section_times, expand_weeks,
-                                          ms_to_date)
+        from xuexitong_mcp.client import expand_weeks, ms_to_date
 
         cur = raw.get("curriculum") or {}
-        sec = parse_section_times(cur.get("lessonTimeConfigArray"))
+        raw_times = cur.get("lessonTimeConfigArray") or []
+        lessons_raw = raw.get("lessons") or []
+
+        # 先统计课程实际用到的最多到第几节，保证节次表覆盖所有课
+        max_begin = 0
+        for les in lessons_raw:
+            try:
+                b = int(les.get("beginNumber") or 0)
+                ln = int(les.get("length") or 1)
+                max_begin = max(max_begin, b + max(0, ln - 1))
+            except Exception:
+                pass
+
+        # 按**下标对齐**解析节次表。
+        # 不用 xuexitong_mcp 的 parse_section_times：它会跳过空项，
+        # 导致后续节次下标整体前移，课程时间错位；本校配置末项为空串时，
+        # 还会少解析出一节，使最后一节课被误判越界丢弃。
+        sec = _parse_section_times_aligned(raw_times, need=max_begin)
 
         first = cur.get("firstWeekDate") or cur.get("firstWeekDateReal")
         first_monday = ms_to_date(first) if first else None
 
         out: list[Lesson] = []
-        for les in raw.get("lessons") or []:
+        for les in lessons_raw:
             begin = int(les.get("beginNumber") or 1)
             length = int(les.get("length") or 1)
             if not (1 <= begin <= len(sec)):
@@ -315,6 +331,110 @@ class ScheduleModel:
             return m
         except Exception:
             return None
+
+
+def _parse_section_times_aligned(raw_times: list, need: int = 0
+                                 ) -> list[tuple[time, time]]:
+    """按**下标对齐**解析节次表，自动适配各校不同的节数与时长。
+
+    为什么不用 xuexitong_mcp 的 parse_section_times：
+        它会跳过无法解析的项（如空字符串 ""），使结果**下标错位**——
+        若第 3 项为空，则结果里的第 3 个元素其实是原始的第 4 节时间，
+        导致该节之后所有课程的时间整体前移一节。
+        不同学校的配置差异（12 节/11 节、45 分钟/50 分钟）也会因此出错。
+
+    本函数保证：返回值第 i 个元素恒等于原始数组第 i 项的时间；
+    无法解析的位置用相邻节次的**实际间隔**推算（而非硬编码 45 分钟），
+    从而自动适配任意节数与时长。
+    """
+    from datetime import datetime as _dt
+
+    def parse_one(item) -> tuple[time, time] | None:
+        try:
+            s = str(item or "").strip()
+            if not s:
+                return None
+            # 兼容 "08:00-08:50"、"08:00~08:50"、"08：00-08：50" 等写法
+            for sep in ("-", "~", "—", "－"):
+                if sep in s:
+                    a, b = s.split(sep, 1)
+                    break
+            else:
+                return None
+            def norm(x: str) -> str:
+                x = x.strip().strip("：:“”\"'()（）【】[] ")
+                x = x.replace("：", ":")
+                return x
+            a, b = norm(a), norm(b)
+            t1 = _dt.strptime(a, "%H:%M").time()
+            t2 = _dt.strptime(b, "%H:%M").time()
+            return (t1, t2)
+        except Exception:
+            return None
+
+    n = max(len(raw_times or []), need)
+    slots: list[tuple[time, time] | None] = [
+        parse_one(raw_times[i]) if i < len(raw_times or []) else None
+        for i in range(n)
+    ]
+
+    # 统计已解析节次的典型时长与间隔，用于补齐空缺位置
+    durations: list[int] = []
+    gaps: list[int] = []
+    prev_end = None
+    for s in slots:
+        if not s:
+            continue
+        d = (s[1].hour * 60 + s[1].minute) - (s[0].hour * 60 + s[0].minute)
+        if d > 0:
+            durations.append(d)
+        if prev_end is not None:
+            g = (s[0].hour * 60 + s[0].minute) - prev_end
+            if 0 <= g <= 180:      # 过滤跨午休等异常间隔
+                gaps.append(g)
+        prev_end = s[1].hour * 60 + s[1].minute
+
+    def mode(vals: list[int], default: int) -> int:
+        if not vals:
+            return default
+        from collections import Counter
+        return Counter(vals).most_common(1)[0][0]
+
+    dur = mode(durations, 45)
+    gap = mode(gaps, 10)
+
+    # 前向填充：缺失项紧接上一节结束时间
+    for i in range(n):
+        if slots[i] is not None:
+            continue
+        # 找前一个有效节次
+        prev_idx = None
+        for j in range(i - 1, -1, -1):
+            if slots[j] is not None:
+                prev_idx = j
+                break
+        if prev_idx is not None:
+            pe = slots[prev_idx][1]
+            start = pe.hour * 60 + pe.minute + gap
+        else:
+            # 找后一个有效节次，往前倒推
+            nxt_idx = None
+            for j in range(i + 1, n):
+                if slots[j] is not None:
+                    nxt_idx = j
+                    break
+            if nxt_idx is not None:
+                ns = slots[nxt_idx][0]
+                start = (ns.hour * 60 + ns.minute) - gap * (nxt_idx - i) \
+                        - dur * (nxt_idx - i) + gap
+            else:
+                start = 8 * 60 + i * (dur + gap)
+        end = start + dur
+        slots[i] = (time((start // 60) % 24, start % 60),
+                    time((end // 60) % 24, end % 60))
+
+    # 兜底：仍为空（理论上不会发生）时给一个占位
+    return [(s if s else (time(8, 0), time(8, 45))) for s in slots]
 
 
 def make_client():

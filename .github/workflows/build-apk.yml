@@ -104,27 +104,33 @@ jobs:
           #   sdkmanager_path = join(android_sdk_dir, 'tools', 'bin', 'sdkmanager')
           # 它不认 cmdline-tools/latest/bin/ 这类新布局。
           #
-          # 新版 SDK 只有 cmdline-tools，没有旧式 tools/。这里把
-          # cmdline-tools/latest **整个复制**到 tools/（不用符号链接：
-          # sdkmanager 是启动脚本，依赖自身相对路径下的 lib/，
-          # 复制可保证其内部路径解析正确）。
-          if [ ! -x "$SDK/tools/bin/sdkmanager" ]; then
+          # 但直接把 cmdline-tools 复制到 tools/ 也不行：sdkmanager 会
+          # 沿自身真实路径向上寻找 <sdk>/cmdline-tools/<ver>/ 来推断 SDK 根，
+          # 复制到 tools/ 后它报 "Could not determine SDK root"。
+          #
+          # 因此这里用**符号链接**而不是复制：链接位于 tools/bin/，
+          # 但 sdkmanager 解析自身真实路径时看到的仍是
+          # cmdline-tools/latest/bin/sdkmanager，SDK 根识别正常。
+          if [ ! -e "$SDK/tools/bin/sdkmanager" ]; then
             SRC=""
             for c in "$SDK/cmdline-tools/latest" "$SDK"/cmdline-tools/*; do
               if [ -d "$c/bin" ] && [ -f "$c/bin/sdkmanager" ]; then SRC="$c"; break; fi
             done
             if [ -n "$SRC" ]; then
-              echo "从 $SRC 复制到 $SDK/tools（适配 buildozer 的硬编码路径）"
+              echo "链接 $SRC/bin -> $SDK/tools/bin（适配 buildozer 硬编码路径）"
               rm -rf "$SDK/tools"
-              cp -a "$SRC" "$SDK/tools"
-              chmod +x "$SDK/tools/bin/"* 2>/dev/null || true
+              mkdir -p "$SDK/tools"
+              ln -sfn "$SRC/bin" "$SDK/tools/bin"
             else
               echo "错误：cmdline-tools 下未找到 sdkmanager" >&2
               ls -la "$SDK" >&2
               exit 1
             fi
           fi
-          echo "--- tools/bin 内容 ---"
+          echo "--- tools/bin ---"
+          ls -la "$SDK/tools/bin" 2>/dev/null | head -10
+          echo "--- 解析后的真实路径 ---"
+          readlink -f "$SDK/tools/bin/sdkmanager" 2>/dev/null || echo "(readlink 不可用)"
           ls "$SDK/tools/bin" 2>/dev/null || echo "(无 tools/bin)"
 
           # 写入 spec —— 这才是 buildozer 真正读取的地方
@@ -142,12 +148,23 @@ jobs:
           echo "spec 写入的 SDK 路径: $SDK"
           # 严格检查 buildozer 硬编码的那个路径
           SM="$SDK/tools/bin/sdkmanager"
-          if [ ! -f "$SM" ]; then
+          if [ ! -e "$SM" ]; then
             echo "错误：buildozer 需要的 $SM 不存在" >&2
             exit 1
           fi
           echo "sdkmanager: $SM"
-          "$SM" --version 2>&1 | tail -3
+          echo "真实路径: $(readlink -f "$SM")"
+
+          # 关键校验：sdkmanager 能否自行识别 SDK 根。
+          # 之前复制到 tools/ 时这里会报 "Could not determine SDK root"。
+          if ! "$SM" --version > /tmp/sm_ver.txt 2>&1; then
+            echo "错误：sdkmanager 无法运行，输出如下：" >&2
+            cat /tmp/sm_ver.txt >&2
+            exit 1
+          fi
+          echo "sdkmanager 版本:"
+          cat /tmp/sm_ver.txt
+
           echo "--- 已安装的 build-tools ---"
           ls "$SDK/build-tools" 2>/dev/null || echo "(无 build-tools，将由构建过程安装)"
           echo "--- aidl 探测 ---"

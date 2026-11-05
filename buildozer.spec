@@ -25,19 +25,16 @@ version = 1.0.0
 # 重要：python-for-android **不会自动解析并打包纯 Python 依赖**，
 # 每个包都必须显式列出，否则运行时 ImportError。
 #
-# 曾经的闪退原因：只写了 kivymd，导致 kivymd 的依赖
-# materialyoucolor / materialshapes / asynckivy 全部缺失，
-# 而 kivymd/theming.py 在模块顶层 import materialyoucolor，
-# 于是 App 在导入阶段就崩溃（连 crashlog 都来不及运行）。
-# 实测设备上 site-packages 里确实没有这三个包。
+# 为什么弃用 KivyMD：
+#   KivyMD 2.0 要求 materialyoucolor>=3.0.3、asynckivy<0.7，
+#   但 p4a 的 recipe 装的是 materialyoucolor 2.0.10、asynckivy 0.12.1，
+#   版本不符导致 App 在 import 阶段崩溃（实测：kivymd/theming.py 顶层
+#   import materialyoucolor，装载的版本 API 不兼容）。
+#   KivyMD 1.2.0 虽无外部依赖，但 API 与当前代码差异大。
 #
-# KivyMD 2.0 的完整依赖：
-#   kivy>=2.3.0       -> 有 recipe
-#   pillow            -> 有 recipe
-#   materialyoucolor  -> 含 C 扩展，p4a 会用 sdist 编译
-#   materialshapes    -> 纯 Python
-#   asynckivy>=0.6,<0.7 -> 纯 Python
-requirements = python3,kivy==2.3.1,kivymd==2.0.0,materialyoucolor,materialshapes,asynckivy,plyer,requests,pycryptodome
+# 现改为**纯 Kivy**：界面用 Canvas 自绘（圆角卡片、色条、今日高亮），
+# 视觉与之前一致，但没有第三方 UI 依赖，彻底避开版本冲突。
+requirements = python3,kivy==2.3.1,plyer,requests,pycryptodome
 
 # ---------------------------- Android
 android.archs = arm64-v8a

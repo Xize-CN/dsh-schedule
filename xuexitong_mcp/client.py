@@ -636,19 +636,44 @@ class ChaoxingClient:
         连续 max_empty_streak 周无课即认定学期结束，提前止损；
         结果缓存 10 分钟。
         """
+        def _log(msg):
+            try:
+                import crashlog
+                crashlog.write(msg)
+            except Exception:
+                pass
+
         now = time.time()
         if not refresh and self._sched_full_cache is not None \
                 and now - self._sched_full_cache_at < SCHEDULE_FULL_TTL:
             return self._sched_full_cache
-        cur = self.fetch_schedule()["curriculum"]
+        try:
+            base = self.fetch_schedule()
+        except Exception as e:
+            _log(f"fetch_schedule_full: 基础请求异常 {type(e).__name__}: {e}")
+            raise
+        cur = base["curriculum"]
         max_week = min(int(cur.get("maxWeek") or 25), 30)
         merged: dict[tuple, dict] = {}
         empty_streak = 0
+        detail = []
         for w in range(1, max_week + 1):
-            lessons = self.fetch_schedule(w)["lessons"]
+            try:
+                lessons = self.fetch_schedule(w)["lessons"]
+            except Exception as e:
+                # 单周失败不应中断整体，但要记录下来
+                _log(f"第{w}周请求失败: {type(e).__name__}: {e}")
+                empty_streak += 1
+                detail.append(f"{w}:ERR")
+                if empty_streak >= max_empty_streak:
+                    detail.append("BREAK")
+                    break
+                continue
+            detail.append(f"{w}:{len(lessons)}")
             if not lessons:
                 empty_streak += 1
                 if empty_streak >= max_empty_streak:
+                    detail.append("BREAK")
                     break
                 continue
             empty_streak = 0
@@ -663,6 +688,7 @@ class ChaoxingClient:
                     item = dict(les)
                     item["_weeknums"] = [w]
                     merged[key] = item
+        _log(f"逐周结果: maxWeek={max_week} {' '.join(detail)} | 合并后={len(merged)}")
         for item in merged.values():
             item["weeks"] = compress_weeks(item.pop("_weeknums"))
         result = {"curriculum": cur, "lessons": list(merged.values())}

@@ -903,6 +903,23 @@ class ScheduleApp(App):
     def login_async(self, phone, pwd, cb):
         def work():
             try:
+                # 登录前必须彻底清除上一个账号的登录痕迹，否则会串号：
+                #   1) 丢弃缓存的 client —— 其 requests.Session 里有旧 cookie；
+                #   2) 删除磁盘上的 session_cookies.json ——
+                #      新建 client 时会从该文件恢复 cookie，
+                #      学习通见到旧 cookie 可能判定「已登录」而忽略本次凭据，
+                #      表现为登录 B 账号却显示 A 账号的课表。
+                self._client = None
+                try:
+                    from schedule_data import app_data_dir
+                    import os as _os
+                    ck = _os.path.join(app_data_dir(), "session_cookies.json")
+                    if _os.path.exists(ck):
+                        _os.remove(ck)
+                        crashlog.write("登录前已清除旧 cookie 文件")
+                except Exception:
+                    crashlog.write("清除旧 cookie 失败:\n" + traceback.format_exc())
+
                 c = self._client_get()
                 res = c.login(phone, pwd)
                 if not res.ok:

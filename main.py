@@ -362,7 +362,11 @@ class WeekScreen(Widget):
         self._cards = []
 
         # ScrollView 必须作为子控件挂进来，否则不会获得尺寸也不会绘制。
-        self.sv = ScrollView(do_scroll_x=True, do_scroll_y=True,
+        # 只允许横向滚动：7 列在手机上放不下需要左右滑动，
+        # 但纵向固定显示全部节次（内容高度已等于控件高度，纵向本无可滚动空间，
+        # 关闭后也避免误触时上下抖动）。
+        self.sv = ScrollView(do_scroll_x=True, do_scroll_y=False,
+                             scroll_x=0, scroll_y=1,
                              bar_width=dp(2), pos=self.pos, size=self.size)
         self.host = FloatLayout(size_hint=(None, None),
                                 size=(dp(800), dp(600)))

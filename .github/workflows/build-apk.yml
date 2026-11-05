@@ -100,6 +100,33 @@ jobs:
           printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b9409646a918e30573bab4c9c91346d8abd\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK/licenses/android-sdk-license"
           printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n' > "$SDK/licenses/android-sdk-preview-license"
 
+          # buildozer 1.6.0 的 sdkmanager_path 是**硬编码**的：
+          #   sdkmanager_path = join(android_sdk_dir, 'tools', 'bin', 'sdkmanager')
+          # 它不认 cmdline-tools/latest/bin/ 这类新布局。
+          #
+          # 新版 SDK 只有 cmdline-tools，没有旧式 tools/。这里把
+          # cmdline-tools/latest **整个复制**到 tools/（不用符号链接：
+          # sdkmanager 是启动脚本，依赖自身相对路径下的 lib/，
+          # 复制可保证其内部路径解析正确）。
+          if [ ! -x "$SDK/tools/bin/sdkmanager" ]; then
+            SRC=""
+            for c in "$SDK/cmdline-tools/latest" "$SDK"/cmdline-tools/*; do
+              if [ -d "$c/bin" ] && [ -f "$c/bin/sdkmanager" ]; then SRC="$c"; break; fi
+            done
+            if [ -n "$SRC" ]; then
+              echo "从 $SRC 复制到 $SDK/tools（适配 buildozer 的硬编码路径）"
+              rm -rf "$SDK/tools"
+              cp -a "$SRC" "$SDK/tools"
+              chmod +x "$SDK/tools/bin/"* 2>/dev/null || true
+            else
+              echo "错误：cmdline-tools 下未找到 sdkmanager" >&2
+              ls -la "$SDK" >&2
+              exit 1
+            fi
+          fi
+          echo "--- tools/bin 内容 ---"
+          ls "$SDK/tools/bin" 2>/dev/null || echo "(无 tools/bin)"
+
           # 写入 spec —— 这才是 buildozer 真正读取的地方
           if grep -q '^android.sdk_path' buildozer.spec; then
             sed -i "s|^android.sdk_path.*|android.sdk_path = $SDK|" buildozer.spec
@@ -109,19 +136,23 @@ jobs:
           echo "--- spec 中的 Android 配置 ---"
           grep -E '^android\.' buildozer.spec
 
-      - name: 确认 sdkmanager 可用
+      - name: 确认 sdkmanager 可用（buildozer 将使用的路径）
         run: |
           SDK=$(grep '^android.sdk_path' buildozer.spec | sed 's/.*= *//')
           echo "spec 写入的 SDK 路径: $SDK"
-          SM=""
-          for c in "$SDK/cmdline-tools/latest/bin/sdkmanager" "$SDK/tools/bin/sdkmanager"; do
-            [ -x "$c" ] && SM="$c" && break
-          done
-          if [ -z "$SM" ]; then echo "错误：找不到 sdkmanager" >&2; exit 1; fi
+          # 严格检查 buildozer 硬编码的那个路径
+          SM="$SDK/tools/bin/sdkmanager"
+          if [ ! -f "$SM" ]; then
+            echo "错误：buildozer 需要的 $SM 不存在" >&2
+            exit 1
+          fi
           echo "sdkmanager: $SM"
           "$SM" --version 2>&1 | tail -3
           echo "--- 已安装的 build-tools ---"
           ls "$SDK/build-tools" 2>/dev/null || echo "(无 build-tools，将由构建过程安装)"
+          echo "--- aidl 探测 ---"
+          AIDL=$(ls "$SDK"/build-tools/*/aidl 2>/dev/null | head -1 || true)
+          if [ -n "$AIDL" ]; then echo "aidl: $AIDL"; else echo "(尚无 aidl，sdkmanager 会在构建时安装 build-tools)"; fi
 
       - name: 构建 debug APK
         # 不再使用 `yes`：

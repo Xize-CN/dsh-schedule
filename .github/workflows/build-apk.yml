@@ -43,19 +43,15 @@ jobs:
           echo "JAVA_HOME=$JAVA_HOME"
           java -version
 
-      - name: 缓存 pip 与 python-for-android 源码
-        # 注意：**不要**缓存整个 ~/.buildozer。
-        # 它包含 android-sdk / android-ndk，一旦某次下载不完整就被固化进缓存，
-        # 下次构建看到目录存在便跳过下载，随后报 "sdkmanager does not exist"。
-        # 这里只缓存可安全复用的部分：pip 缓存与 p4a 的 git 源码。
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.buildozer/android/platform/python-for-android
-          key: ${{ runner.os }}-p4a-${{ hashFiles('buildozer.spec') }}
-          restore-keys: |
-            ${{ runner.os }}-p4a-
+      # 暂不启用缓存：此前几轮失败都与缓存里的不完整 SDK 有关
+      # （restore-keys 前缀也会命中旧缓存）。等完整构建跑通一次后
+      # 再按需加回，且只缓存 ~/.cache/pip。
+      #
+      # - name: 缓存 pip
+      #   uses: actions/cache@v4
+      #   with:
+      #     path: ~/.cache/pip
+      #     key: ${{ runner.os }}-pip-${{ hashFiles('buildozer.spec') }}
 
       - name: 安装 buildozer
         # cython 不锁死版本：buildozer 会自行拉取兼容版本，
@@ -66,55 +62,64 @@ jobs:
           buildozer --version
           python3 -c "import cython; print('cython', cython.__version__)" || echo "cython 后续由 buildozer 自动安装"
 
-      - name: 清理残缺的 Android SDK/NDK
-        # 防御性步骤：若缓存或历史残留里有不完整的 SDK（缺 sdkmanager），
-        # buildozer 会误判"已安装"而跳过下载，导致后续找不到 sdkmanager。
-        # 这里检查关键文件，缺失则整个目录删除，强制重新下载。
+      - name: 清理 Android SDK/NDK 并固定环境变量
+        # 背景：多次构建都卡在同一处——
+        #   "# Android SDK found at .../android-sdk"
+        #   "# sdkmanager path .../tools/bin/sdkmanager does not exist"
+        # 即 buildozer 认为 SDK 已存在（于是跳过下载），但目录里没有 sdkmanager。
+        #
+        # 原因有两个，都在这步解决：
+        # 1) 历史残留/缓存里有不完整的 SDK 目录。之前的"有条件删除"判断
+        #    不够可靠（不同版本的 sdkmanager 位置不一样）。这里改为**无条件删除**，
+        #    每次构建都全新下载，宁可多花几分钟也不再猜。
+        # 2) GitHub 的 ubuntu runner 自带 Android SDK
+        #    (/usr/local/lib/android/sdk)，且会把 ANDROID_HOME 传给后续步骤。
+        #    buildozer 可能据此走错路径。这里显式把 ANDROID_HOME /
+        #    ANDROID_SDK_ROOT 指向 buildozer 自己的目录，并写入 GITHUB_ENV
+        #    让后续所有步骤（含 buildozer）都用同一套路径。
         run: |
           PLAT="$HOME/.buildozer/android/platform"
-          SDK="$PLAT/android-sdk"
-          if [ -d "$SDK" ]; then
-            if [ ! -x "$SDK/tools/bin/sdkmanager" ] && [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
-              echo "检测到残缺的 SDK（缺 sdkmanager），删除以强制重新下载"
-              rm -rf "$SDK"
-            else
-              echo "SDK 完整，保留"
-            fi
-          else
-            echo "无历史 SDK，将全新下载"
-          fi
-          NDK_DIR=$(ls -d "$PLAT"/android-ndk-* 2>/dev/null | head -1 || true)
-          if [ -n "$NDK_DIR" ] && [ ! -d "$NDK_DIR/toolchains" ]; then
-            echo "检测到残缺的 NDK（缺 toolchains），删除"
-            rm -rf "$NDK_DIR"
-          fi
+          echo "清理前目录内容:"
+          ls -la "$PLAT" 2>/dev/null || echo "(不存在)"
 
-      - name: 预设 Android SDK 许可
-        # sdkmanager 会弹出 "Accept? (y/N)" 等交互确认。CI 无终端应答，
-        # 结果是跳过安装 build-tools，最终报 "Aidl not found"。
-        # 正确做法是把 License 哈希写进 licenses 目录，sdkmanager 读到即视为已接受。
-        # 注意：这一步必须在上面的清理之后执行，否则许可文件会被一起删掉。
-        run: |
-          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          rm -rf "$PLAT/android-sdk"
+          rm -rf "$PLAT"/android-ndk-*
+          echo "已删除 SDK 与 NDK，将全新下载"
+
+          SDK="$PLAT/android-sdk"
           mkdir -p "$SDK/licenses"
-          echo "24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$SDK/licenses/android-sdk-license"
-          echo "84831b9409646a918e30573bab4c9c91346d8abd" > "$SDK/licenses/android-sdk-preview-license"
-          echo "d56f5187479451eabf01fb78af6dfcb131a6481e" >> "$SDK/licenses/android-sdk-license"
-          echo "已写入许可文件:"
-          ls -la "$SDK/licenses/"
+          # 预写许可，避免 sdkmanager 交互等待（CI 无人应答会导致跳过安装）
+          printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b9409646a918e30573bab4c9c91346d8abd\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK/licenses/android-sdk-license"
+          printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n' > "$SDK/licenses/android-sdk-preview-license"
+          echo "许可文件:"
+          cat "$SDK/licenses/android-sdk-license"
+
+          # 覆盖 runner 预装的 SDK 环境变量，统一指向 buildozer 的目录
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME 已设为 $SDK"
+
+      - name: 确认环境变量已生效
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          if [ "$ANDROID_HOME" != "$HOME/.buildozer/android/platform/android-sdk" ]; then
+            echo "错误：ANDROID_HOME 未按预期设置" >&2
+            exit 1
+          fi
+          echo "环境变量正确"
 
       - name: 构建 debug APK
-        # 为什么这样写：
-        # 1) 不能用 `yes | buildozer | tee` 加 pipefail：
-        #    buildozer 结束后 yes 收不到读者，抛 SIGPIPE 退出码非零，
-        #    pipefail 会把整个管道判为失败（日志里可见 "yes: standard output: Broken pipe"）。
-        # 2) 用进程替换 `<(yes)` 把应答喂给 buildozer 的 stdin，
-        #    真正要看的只有 buildozer 自己的退出码。
-        # 3) 许可已预写，正常情况下根本不会有交互提示，yes 只是兜底。
+        # 不再使用 `yes`：
+        #   许可已在上一步预写，正常情况不会有交互提示；
+        #   而 `yes` 在 buildozer 退出后会产生 SIGPIPE
+        #   ("yes: standard output: Broken pipe")，反而干扰判断，
+        #   之前几次失败中这条信息还盖住了真正的错误。
+        # 用进程替换把输出同时送到 tee 和终端，退出码取 buildozer 自身的。
         env:
           BUILDOZER_WARN_ON_ROOT: "0"
         run: |
-          buildozer -v android debug > >(tee build.log) 2>&1 < <(yes)
+          buildozer -v android debug > >(tee build.log) 2>&1
           rc=$?
           echo "buildozer exit code: $rc"
           exit $rc

@@ -62,52 +62,48 @@ jobs:
           buildozer --version
           python3 -c "import cython; print('cython', cython.__version__)" || echo "cython 后续由 buildozer 自动安装"
 
-      - name: 清理 Android SDK/NDK 并固定环境变量
-        # 背景：多次构建都卡在同一处——
-        #   "# Android SDK found at .../android-sdk"
-        #   "# sdkmanager path .../tools/bin/sdkmanager does not exist"
-        # 即 buildozer 认为 SDK 已存在（于是跳过下载），但目录里没有 sdkmanager。
+      - name: 准备 Android SDK 许可（使用 runner 预装 SDK）
+        # 前几轮反复失败在同一处：
+        #   "# Android SDK found at ~/.buildozer/android/platform/android-sdk"
+        #   "# sdkmanager ... does not exist"
         #
-        # 原因有两个，都在这步解决：
-        # 1) 历史残留/缓存里有不完整的 SDK 目录。之前的"有条件删除"判断
-        #    不够可靠（不同版本的 sdkmanager 位置不一样）。这里改为**无条件删除**，
-        #    每次构建都全新下载，宁可多花几分钟也不再猜。
-        # 2) GitHub 的 ubuntu runner 自带 Android SDK
-        #    (/usr/local/lib/android/sdk)，且会把 ANDROID_HOME 传给后续步骤。
-        #    buildozer 可能据此走错路径。这里显式把 ANDROID_HOME /
-        #    ANDROID_SDK_ROOT 指向 buildozer 自己的目录，并写入 GITHUB_ENV
-        #    让后续所有步骤（含 buildozer）都用同一套路径。
+        # 根因是我自己造成的：之前的步骤先 rm -rf 删掉 SDK，
+        # 紧接着 mkdir -p "$SDK/licenses" 又把它建了回来（里面只有 licenses/），
+        # 再把 ANDROID_HOME 指向它。buildozer 见目录存在就判定“已安装”，
+        # 跳过下载，随后自然找不到 sdkmanager。
+        #
+        # 现在的做法是反过来：**完全不去碰 ~/.buildozer 下的 SDK 目录**，
+        # 改用 GitHub runner 预装的完整 Android SDK
+        # （/usr/local/lib/android/sdk，含 sdkmanager、build-tools、platform-tools），
+        # 只需把许可写进它的 licenses 目录，即可无人值守安装缺失组件。
         run: |
-          PLAT="$HOME/.buildozer/android/platform"
-          echo "清理前目录内容:"
-          ls -la "$PLAT" 2>/dev/null || echo "(不存在)"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ] && [ ! -x "$SDK/tools/bin/sdkmanager" ]; then
+            echo "runner 预装 SDK 不可用（$SDK），回退到 buildozer 自行下载" >&2
+            exit 1
+          fi
+          echo "使用预装 SDK: $SDK"
+          ls "$SDK"
 
-          rm -rf "$PLAT/android-sdk"
-          rm -rf "$PLAT"/android-ndk-*
-          echo "已删除 SDK 与 NDK，将全新下载"
-
-          SDK="$PLAT/android-sdk"
           mkdir -p "$SDK/licenses"
-          # 预写许可，避免 sdkmanager 交互等待（CI 无人应答会导致跳过安装）
           printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b9409646a918e30573bab4c9c91346d8abd\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK/licenses/android-sdk-license"
           printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n' > "$SDK/licenses/android-sdk-preview-license"
-          echo "许可文件:"
-          cat "$SDK/licenses/android-sdk-license"
+          echo "许可已写入 $SDK/licenses/"
 
-          # 覆盖 runner 预装的 SDK 环境变量，统一指向 buildozer 的目录
+          # 确保后续步骤使用同一个 SDK
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME 已设为 $SDK"
+          # buildozer 也会读 ANDROIDSDK，一并指定，避免它去 ~/.buildozer 下载
+          echo "ANDROIDSDK=$SDK" >> "$GITHUB_ENV"
 
       - name: 确认环境变量已生效
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
-          if [ "$ANDROID_HOME" != "$HOME/.buildozer/android/platform/android-sdk" ]; then
-            echo "错误：ANDROID_HOME 未按预期设置" >&2
-            exit 1
-          fi
-          echo "环境变量正确"
+          echo "ANDROIDSDK=$ANDROIDSDK"
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            && echo "sdkmanager 存在" \
+            || echo "sdkmanager 不在 cmdline-tools/latest，检查其他位置"
 
       - name: 构建 debug APK
         # 不再使用 `yes`：

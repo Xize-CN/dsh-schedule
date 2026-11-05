@@ -104,34 +104,47 @@ jobs:
           #   sdkmanager_path = join(android_sdk_dir, 'tools', 'bin', 'sdkmanager')
           # 它不认 cmdline-tools/latest/bin/ 这类新布局。
           #
-          # 但直接把 cmdline-tools 复制到 tools/ 也不行：sdkmanager 会
-          # 沿自身真实路径向上寻找 <sdk>/cmdline-tools/<ver>/ 来推断 SDK 根，
-          # 复制到 tools/ 后它报 "Could not determine SDK root"。
+          # 试过两种方案都失败：
+          #   a) cp -a 复制到 tools/  -> sdkmanager 报 "Could not determine SDK root"
+          #      （它靠自身真实路径上的 cmdline-tools/<ver>/ 推断 SDK 根）
+          #   b) ln -s 到 tools/bin    -> SDK 根能识别了，但报
+          #      "Could not find or load main class com.android.sdklib.tool.sdkmanager.SdkManagerCli"
+          #      （启动脚本按 $APP_HOME/../lib 找 jar，符号链接后相对路径错位）
           #
-          # 因此这里用**符号链接**而不是复制：链接位于 tools/bin/，
-          # 但 sdkmanager 解析自身真实路径时看到的仍是
-          # cmdline-tools/latest/bin/sdkmanager，SDK 根识别正常。
-          if [ ! -e "$SDK/tools/bin/sdkmanager" ]; then
+          # 方案 c) 生成一个**包装脚本**：路径是 tools/bin/sdkmanager（满足 buildozer），
+          # 内容是直接 exec 真正的 sdkmanager，并显式传入 --sdk_root，
+          # 避免它依赖自身路径推断。
+          if [ ! -x "$SDK/tools/bin/sdkmanager" ] || [ -L "$SDK/tools/bin/sdkmanager" ]; then
             SRC=""
             for c in "$SDK/cmdline-tools/latest" "$SDK"/cmdline-tools/*; do
               if [ -d "$c/bin" ] && [ -f "$c/bin/sdkmanager" ]; then SRC="$c"; break; fi
             done
             if [ -n "$SRC" ]; then
-              echo "链接 $SRC/bin -> $SDK/tools/bin（适配 buildozer 硬编码路径）"
+              echo "为 $SDK/tools/bin/sdkmanager 生成包装脚本 -> $SRC/bin/sdkmanager"
               rm -rf "$SDK/tools"
-              mkdir -p "$SDK/tools"
-              ln -sfn "$SRC/bin" "$SDK/tools/bin"
+              mkdir -p "$SDK/tools/bin"
+              cat > "$SDK/tools/bin/sdkmanager" <<EOF
+#!/bin/bash
+# buildozer 硬编码调用 \$SDK/tools/bin/sdkmanager。
+# 真实 sdkmanager 在 cmdline-tools 下；这里直接 exec 它，
+# 保持其自身路径完整（classpath 依赖真实位置），
+# 并只在调用方未指定 --sdk_root 时补上默认值。
+REAL="$SRC/bin/sdkmanager"
+if printf '%s\n' "\$@" | grep -q -- '--sdk_root'; then
+  exec "\$REAL" "\$@"
+else
+  exec "\$REAL" "\$@" --sdk_root="$SDK"
+fi
+EOF
+              chmod +x "$SDK/tools/bin/sdkmanager"
             else
               echo "错误：cmdline-tools 下未找到 sdkmanager" >&2
               ls -la "$SDK" >&2
               exit 1
             fi
           fi
-          echo "--- tools/bin ---"
-          ls -la "$SDK/tools/bin" 2>/dev/null | head -10
-          echo "--- 解析后的真实路径 ---"
-          readlink -f "$SDK/tools/bin/sdkmanager" 2>/dev/null || echo "(readlink 不可用)"
-          ls "$SDK/tools/bin" 2>/dev/null || echo "(无 tools/bin)"
+          echo "--- 包装脚本内容 ---"
+          cat "$SDK/tools/bin/sdkmanager"
 
           # 写入 spec —— 这才是 buildozer 真正读取的地方
           if grep -q '^android.sdk_path' buildozer.spec; then

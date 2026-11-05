@@ -468,11 +468,22 @@ class ChaoxingClient:
             pass
 
     def login(self, phone: str | None = None, password: str | None = None) -> AuthResult:
-        """账号密码登录；成功后 cookie 持久化并刷新登录探测缓存。"""
+        """账号密码登录；成功后 cookie 持久化并刷新登录探测缓存。
+
+        注意：登录前必须**清空 session 里已有的 cookie**。
+        否则会同时存在两个账号的同名 cookie（实测出现
+        "multiple cookies with name '_uid'"），请求时可能取到旧账号的
+        cookie，表现为「登录 B 账号却显示 A 账号的课表」。
+        """
         if not phone or not password:
             phone, password = self._load_credentials()
         if not phone or not password:
             return AuthResult(False, "未提供凭据（config.json / 环境变量 / 参数均无）")
+        # 清空旧 cookie，确保以新账号身份登录
+        try:
+            self.session.cookies.clear()
+        except Exception:
+            pass
         r = self.session.post(
             URL_LOGIN,
             data={

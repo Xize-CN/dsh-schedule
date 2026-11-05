@@ -315,22 +315,98 @@ class LoginScreen(Screen):
                          halign="center", size_hint_y=None, height=dp(24))
         root.add_widget(self.tip)
 
-        hint = ""
-        try:
-            prev = crashlog.read_previous()
-            if prev and "未捕获异常" in prev:
-                tail = [ln for ln in prev.strip().splitlines() if ln.strip()][-1]
-                hint = f"上次崩溃: {tail[:70]}"
-            else:
-                hint = f"日志: {crashlog.log_path()}"
-        except Exception:
-            pass
-        h = label(hint, size=8, color=C_HINT, halign="center",
-                  size_hint_y=None, height=dp(30))
-        root.add_widget(h)
+        # 诊断入口：点开显示日志内容，便于用户截图反馈。
+        # （日志文件位于应用私有目录，用户无法用文件管理器找到，
+        #   所以在界面里直接展示。）
+        self.diag_btn = Button(text="诊断信息", size_hint=(None, None),
+                               size=(dp(88), dp(28)), font_size=dp(11),
+                               background_normal="",
+                               background_color=(0.93, 0.94, 0.96, 1),
+                               color=(0.45, 0.48, 0.55, 1))
+        self.diag_btn.bind(on_release=lambda *a: self.show_diagnostics())
+        diag_row = BoxLayout(size_hint_y=None, height=dp(32))
+        diag_row.add_widget(Widget())
+        diag_row.add_widget(self.diag_btn)
+        diag_row.add_widget(Widget())
+        root.add_widget(diag_row)
         root.add_widget(Widget())
 
         self.add_widget(root)
+
+    def show_diagnostics(self):
+        """弹出诊断信息，可长按选择复制，或截图反馈。"""
+        try:
+            from kivy.uix.popup import Popup
+
+            text = ""
+            try:
+                p = crashlog.log_path()
+                if os.path.exists(p):
+                    with open(p, encoding="utf-8", errors="replace") as f:
+                        data = f.read()
+                    # 只取最后 6000 字符，避免界面卡顿
+                    text = data[-6000:]
+                else:
+                    text = "（暂无日志）"
+            except Exception as e:
+                text = f"读取日志失败: {e}"
+
+            info = [f"版本 {APP_VERSION}",
+                    f"日志: {crashlog.log_path()}",
+                    "-" * 30, text]
+
+            content = BoxLayout(orientation="vertical", spacing=dp(6),
+                                padding=dp(8))
+            # Popup 默认深色底，整体铺白避免文字看不清
+            from kivy.graphics import Color as _Color, Rectangle as _Rect
+            with content.canvas.before:
+                _Color(0.97, 0.975, 0.985, 1)
+                c_rect = _Rect(pos=content.pos, size=content.size)
+            content.bind(pos=lambda w, v: setattr(c_rect, "pos", v),
+                         size=lambda w, v: setattr(c_rect, "size", v))
+
+            sv = ScrollView()
+            lbl = Label(
+                text="\n".join(info),
+                font_size=dp(9),
+                color=(0.12, 0.14, 0.2, 1),
+                size_hint_y=None,
+                halign="left",
+                valign="top",
+            )
+            lbl.text_size = (None, None)
+            lbl.bind(
+                width=lambda w, v: setattr(w, "text_size", (v, None)),
+                texture_size=lambda w, v: setattr(w, "height", v[1]),
+            )
+            sv.add_widget(lbl)
+            content.add_widget(sv)
+
+            btns = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+            close_b = FlatButton(text="关闭", bg=(0.92, 0.93, 0.95, 1),
+                                 fg=C_TEXT)
+            copy_b = FlatButton(text="复制全部")
+            btns.add_widget(copy_b)
+            btns.add_widget(close_b)
+            content.add_widget(btns)
+
+            popup = Popup(title="诊断信息", content=content,
+                          size_hint=(0.94, 0.86), auto_dismiss=True,
+                          separator_color=(0.9, 0.9, 0.92, 1))
+            close_b.bind(on_release=lambda *a: popup.dismiss())
+            copy_b.bind(on_release=lambda *a: self._copy_diag("\n".join(info)))
+            popup.open()
+        except Exception:
+            crashlog.write("打开诊断界面失败:\n" + traceback.format_exc())
+
+    def _copy_diag(self, text):
+        try:
+            from kivy.core.clipboard import Clipboard
+            Clipboard.copy(text)
+            self.tip.color = (0.20, 0.60, 0.35, 1)
+            self.tip.text = "已复制到剪贴板"
+        except Exception:
+            crashlog.write("复制诊断信息失败:\n" + traceback.format_exc())
 
     def do_login(self):
         phone = (self.phone.text or "").strip()

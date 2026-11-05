@@ -63,6 +63,9 @@ def _font_name() -> str:
 
 WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
 
+# 版本号：与 buildozer.spec 的 version 保持一致，显示在登录页的测试版标识上
+APP_VERSION = "0.9.0"
+
 PALETTE = [
     (0.26, 0.53, 0.96), (0.91, 0.34, 0.35), (0.16, 0.68, 0.51),
     (0.95, 0.61, 0.19), (0.55, 0.40, 0.87), (0.13, 0.65, 0.76),
@@ -255,12 +258,37 @@ class LoginScreen(Screen):
         super().__init__(**kw)
         root = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(12))
 
-        root.add_widget(Widget(size_hint_y=0.12))
+        root.add_widget(Widget(size_hint_y=0.10))
         root.add_widget(label("学习通课表", size=26, bold=True,
                               halign="center", size_hint_y=None, height=dp(46)))
+
+        # 测试版标识：让使用者在 App 内就能看到这是测试版，
+        # 不依赖外部说明文档是否被转发。
+        badge_row = BoxLayout(size_hint_y=None, height=dp(30),
+                              padding=(dp(40), 0))
+        badge = RoundedBox(bg=(0.98, 0.80, 0.35, 1), radius=dp(11))
+        badge_lbl = label(f"测试版 v{APP_VERSION} · 功能不完整",
+                          size=11, bold=True, color=(0.45, 0.30, 0.02, 1),
+                          halign="center", valign="middle")
+        badge_lbl.size_hint = (1, 1)
+        badge.add_widget(badge_lbl)
+        badge_row.add_widget(badge)
+        root.add_widget(badge_row)
+
         root.add_widget(label("登录后课表保存在本机", size=12, color=C_SUB,
-                              halign="center", size_hint_y=None, height=dp(24)))
-        root.add_widget(Widget(size_hint_y=0.06))
+                              halign="center", size_hint_y=None, height=dp(22)))
+
+        # 账号安全说明：对方输入自己账号前最关心的信息
+        safe = label(
+            "密码仅用于登录，不会保存到手机\n"
+            "课表直连学习通官方服务器，不经过第三方",
+            size=10, color=(0.50, 0.53, 0.60, 1),
+            halign="center", valign="top",
+            size_hint_y=None, height=dp(32))
+        safe.bind(width=lambda w, v: setattr(w, "text_size", (v, None)))
+        root.add_widget(safe)
+
+        root.add_widget(Widget(size_hint_y=0.03))
 
         self.phone = TextInput(
             hint_text="手机号", multiline=False, input_type="number",

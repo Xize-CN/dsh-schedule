@@ -829,18 +829,35 @@ class MainScreen(Screen):
             self._logout_now()
 
     def _logout_now(self):
+        """登出：清除所有与登录相关的本地数据。
+
+        必须同时删除两处：
+          - session.json        （本 App 自己记录的会话快照）
+          - session_cookies.json（ChaoxingClient 持久化的 cookie）
+        只删前者会导致下次启动时 client 又从 cookie 文件恢复登录态，
+        表现为「已登出但仍处于登录状态」，甚至串到上一个账号的数据。
+        """
         try:
             Session.clear()
         except Exception:
             crashlog.write("清除会话失败:\n" + traceback.format_exc())
         try:
-            # 同时删掉课表缓存，避免登出后仍能看到上一个人的课表
-            from schedule_data import _cache_file
+            from schedule_data import _cache_file, app_data_dir
+            # 删课表缓存
             p = _cache_file()
             if os.path.exists(p):
                 os.remove(p)
+            # 删 client 的 cookie 文件（关键：否则登出不彻底）
+            ck = os.path.join(app_data_dir(), "session_cookies.json")
+            if os.path.exists(ck):
+                os.remove(ck)
+                crashlog.write("登出：已删除 session_cookies.json")
+            # 删可能存在的旧凭据文件
+            cfg = os.path.join(app_data_dir(), "config.json")
+            if os.path.exists(cfg):
+                os.remove(cfg)
         except Exception:
-            crashlog.write("清除课表缓存失败:\n" + traceback.format_exc())
+            crashlog.write("清除本地数据失败:\n" + traceback.format_exc())
         App.get_running_app().logout_reset()
 
     def toast(self, text):

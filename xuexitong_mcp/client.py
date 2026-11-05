@@ -630,8 +630,29 @@ class ChaoxingClient:
         字段（首周日期）可交叉验证。
         """
         data = {"week": week} if week else {}
-        j = self.post(URL_SCHEDULE, data=data).json()
+        resp = self.post(URL_SCHEDULE, data=data)
+        try:
+            j = resp.json()
+        except Exception:
+            # 返回的不是 JSON（通常是登录失效后返回的 HTML 登录页），
+            # 记录状态码与内容开头，便于判断是「登录失效」还是「接口异常」。
+            try:
+                import crashlog
+                snippet = (resp.text or "")[:200].replace("\n", " ")
+                crashlog.write(
+                    f"课表接口返回非 JSON (week={week}, "
+                    f"status={getattr(resp, 'status_code', '?')}, "
+                    f"url={(getattr(resp, 'url', '') or '')[:120]}): {snippet}")
+            except Exception:
+                pass
+            raise
         if j.get("result") != 1:
+            try:
+                import crashlog
+                crashlog.write(f"课表接口 result!=1 (week={week}): "
+                               f"result={j.get('result')!r} msg={j.get('msg')!r}")
+            except Exception:
+                pass
             raise RuntimeError("课表接口返回失败: " + str(j.get("msg")))
         body = j.get("data") or {}
         return {"curriculum": body.get("curriculum") or {},
@@ -673,6 +694,28 @@ class ChaoxingClient:
             raise
         cur = base["curriculum"]
         max_week = min(int(cur.get("maxWeek") or 25), 30)
+        # 记录 curriculum 的关键字段：排查「拉不到课」时，这是最先要看的信息。
+        # 常见异常：maxWeek 缺失/为 0、firstWeekDate 缺失、节次表为空、
+        # 学校使用独立部署导致字段名不同。
+        try:
+            arr = cur.get("lessonTimeConfigArray") or []
+            _log(
+                "curriculum: "
+                f"maxWeek={cur.get('maxWeek')!r} "
+                f"firstWeekDate={cur.get('firstWeekDate')!r} "
+                f"schoolYear={cur.get('schoolYear')!r} "
+                f"semester={cur.get('semester')!r} "
+                f"节次项数={len(arr)} "
+                f"当前周课程数={len(base.get('lessons') or [])} "
+                f"字段数={len(cur)}"
+            )
+            if not cur:
+                _log("警告：curriculum 为空对象，接口未返回学期信息")
+            elif cur.get("maxWeek") in (None, 0, "0"):
+                _log(f"警告：maxWeek 异常({cur.get('maxWeek')!r})，"
+                     "可能是该账号本学期未排课或学校接口不同")
+        except Exception:
+            pass
         merged: dict[tuple, dict] = {}
         detail = []
         failed_weeks = []

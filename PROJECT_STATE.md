@@ -349,7 +349,143 @@ raw = c.fetch_schedule_full()
 
 ---
 
-## 9. 参考数据
+## 9. 在电脑上跑界面并截图
+
+改 UI 时最有用的手段：**在电脑上把 App 跑起来，用代码自动截图**，
+不用每次打包 20 分钟再装到手机看效果。
+
+### 9.1 能正常显示图形的关键设置
+
+Kivy 在 Windows 上起窗口需要几样东西，缺一个就会报 `Unable to get Window provider`
+或者弹出一个尺寸不对 / 看不清的窗口。下面是可靠的一套：
+
+```powershell
+# 1) 让 Kivy 的配置/缓存写到工作区，不污染用户目录，也便于清理
+$env:KIVY_HOME = 'D:\dsh-work\.kivy'
+
+# 2) 避免 Kivy 解析命令行参数（否则 pytest / 自定义 argv 会被吃掉）
+$env:KIVY_NO_ARGS = '1'
+
+# 3) 中文输出不乱码
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+```
+
+```python
+# 4) 窗口尺寸必须在 import kivy.core.window 之前设定，
+#    而且要用 Config，不是直接改 Window.size（后者会被重新计算覆盖）
+from kivy.config import Config
+Config.set('graphics', 'width', '400')
+Config.set('graphics', 'height', '820')
+Config.set('graphics', 'resizable', '0')   # 固定尺寸，截图才稳定
+```
+
+> 400×820 是刻意选的：接近手机竖屏比例（约 1:2.05），
+> 布局效果与真机上一致，不会出现电脑上好看、手机上挤爆的情况。
+
+**⚠️ 高 DPI 屏幕上 Config 的宽高会被放大**
+
+实测：设 `Config.set('graphics','width','400')`，`Window.size` 报出来却是 `(600, 1230)`。
+这是 Windows 显示缩放（这台机器 150%）导致的 —— Kivy 按物理像素换算，乘了 1.5。
+
+**截图前先打印 `Window.size` 确认实际尺寸**，不要假设等于 Config 里写的值。
+若要精确控制像素，用 `Config.set('graphics','dpi','96')` 抵消缩放，
+或直接在 `Window.size` 上做后处理。
+
+**SDL2 依赖**：Kivy 的 `kivy_deps.sdl2` 把 DLL 放在
+`<local-packages>\share\sdl2\bin`，**不在 `site-packages\kivy_deps\sdl2\` 里面**。
+所以「搜包目录里没有 DLL」不等于装不上。要判断是否可用，直接问运行时：
+
+```python
+from kivy.core.window import Window
+print(Window.__class__.__name__)     # 能打印 WindowSDL 就是正常的
+# 或
+import kivy_deps.sdl2 as s; print(s.dep_bins)   # 真实的 DLL 目录
+```
+
+### 9.2 自动截图的模板
+
+`Window.screenshot(name=...)` **会自动追加 `0001` 这样的序号**，
+所以文件名不能当确切路径用，写完要按前缀去找。
+
+```python
+import os, sys
+sys.path.insert(0, r'D:\dsh-work\app')
+os.environ['KIVY_NO_ARGS'] = '1'
+
+from kivy.config import Config
+Config.set('graphics', 'width', '400')
+Config.set('graphics', 'height', '820')
+Config.set('graphics', 'resizable', '0')
+
+from kivy.clock import Clock
+from kivy.core.window import Window
+import main
+
+print('Window provider:', Window.__class__.__name__)
+print('窗口尺寸:', Window.size)      # 务必确认，高 DPI 下不等于 Config 里的值
+
+app = main.ScheduleApp()
+
+def check(dt):
+    print('屏幕:', app.sm.current)
+    m = app._main
+    if m and hasattr(m, 'week'):
+        print('标题:', m.title.text)
+        print('卡片:', len(m.week._cards))
+
+def shot(dt):
+    Window.screenshot(name=r'D:\dsh-work\shot.png')   # 实际生成 shot0001.png
+    print('SHOT')
+
+Clock.schedule_once(check, 8)     # 8 秒后再查：此时布局和字体都已就绪
+Clock.schedule_once(shot, 10)
+Clock.schedule_once(lambda d: app.stop(), 12)
+app.run()
+```
+
+### 9.3 三个容易踩的点
+
+**① 截图必须延迟**
+
+`app.run()` 之后立刻截图会得到空白或半成品 —— 字体还在加载、布局还没算完。
+经验值：**至少等 5 秒**，涉及联网拉课表则等 8-10 秒。
+
+**② 截完要自己 stop**
+
+不加 `Clock.schedule_once(lambda d: app.stop(), N)` 的话进程会一直挂着，
+在脚本里跑会卡住不返回。
+
+**③ 别用 `Config.set('graphics', 'fullscreen', ...)`**
+
+全屏模式下截图会把桌面其他窗口也拍进去，且分辨率不固定，对比版本时不可靠。
+
+### 9.4 手机端截图
+
+```powershell
+$adb shell screencap -p /sdcard/shot.png
+$adb pull /sdcard/shot.png D:\dsh-work\shot-phone.png
+$adb shell rm /sdcard/shot.png
+```
+
+### 9.5 用 git worktree 对比历史版本
+
+想看某个旧版长什么样，**不要 `git checkout`**（会让工作区处于游离状态，
+而且容易把当前分支指针搞乱）。用 worktree：
+
+```powershell
+cd D:\dsh-work\app
+git worktree add D:\dsh-work\wt-old <提交哈希> --detach
+# 在 D:\dsh-work\wt-old 里跑截图脚本（sys.path 指向那个目录）
+git worktree remove D:\dsh-work\wt-old --force    # 用完删掉
+```
+
+> ⚠️ 踩过的坑：`git worktree add` 如果在主仓库里执行且没指定 `--detach`，
+> 有可能把主仓库的 HEAD 一起带走。**一定要加 `--detach`，用完 `git worktree list` 确认。**
+
+---
+
+## 10. 参考数据
 
 作者账号（重庆电子科技职业大学）：
 
@@ -367,11 +503,12 @@ raw = c.fetch_schedule_full()
 
 ---
 
-## 10. 三条建议
+## 11. 三条建议
 
 1. **先读 §7，别先改代码。** 唯一未解问题卡在协议层，客户端乱试参数是浪费时间。
 2. **改 UI 前先看 §4。** Kivy 布局规则与 Web/Flutter 差别大，`Widget` 不布局子控件尤其反直觉。
-3. **改动先本地跑一遍再打包。** 打包 20 分钟，`& $py main.py` 几秒。可用 `Clock.schedule_once` 定时截图做自动化验证。
+3. **改动先本地跑一遍再打包。** 打包 20 分钟，`& $py main.py` 几秒。
+   配合 §9 的自动截图，可以在不看屏幕的情况下确认界面没坏。
 
 ---
 

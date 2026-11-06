@@ -87,6 +87,57 @@ def _session_file() -> str:
     return os.path.join(app_data_dir(), "session.json")
 
 
+def _settings_file() -> str:
+    return os.path.join(app_data_dir(), "settings.json")
+
+
+# ---------------------------------------------------------------------------
+# 应用设置（主题等）
+# ---------------------------------------------------------------------------
+
+
+class Settings:
+    """轻量设置存储。目前只有外观模式，后续可扩展。
+
+    appearance 取值：
+        "system" 跟随系统 / "light" 白天 / "dark" 黑夜
+    """
+
+    KEY_APPEARANCE = "appearance"
+    VALID_APPEARANCE = ("system", "light", "dark")
+
+    def __init__(self, data: dict | None = None):
+        self._data = dict(data or {})
+
+    @staticmethod
+    def load() -> "Settings":
+        try:
+            with open(_settings_file(), encoding="utf-8") as f:
+                d = json.load(f)
+            return Settings(d if isinstance(d, dict) else {})
+        except Exception:
+            return Settings()
+
+    def save(self) -> None:
+        try:
+            with open(_settings_file(), "w", encoding="utf-8") as f:
+                json.dump(self._data, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    @property
+    def appearance(self) -> str:
+        v = self._data.get(self.KEY_APPEARANCE, "system")
+        return v if v in self.VALID_APPEARANCE else "system"
+
+    @appearance.setter
+    def appearance(self, value: str) -> None:
+        if value not in self.VALID_APPEARANCE:
+            value = "system"
+        self._data[self.KEY_APPEARANCE] = value
+        self.save()
+
+
 # ---------------------------------------------------------------------------
 # 凭据与会话
 # ---------------------------------------------------------------------------

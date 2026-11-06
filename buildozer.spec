@@ -40,7 +40,8 @@ source.exclude_patterns = *.pyc, shot*.png, _shot.py, _fonttmp
 #
 # 现改为**纯 Kivy**：界面用 Canvas 自绘（圆角卡片、色条、今日高亮），
 # 视觉与之前一致，但没有第三方 UI 依赖，彻底避开版本冲突。
-requirements = python3,kivy==2.3.1,plyer,requests,pycryptodome
+# pyjnius：读 Android 系统深色模式（Configuration.uiMode）与调用系统分享
+requirements = python3,kivy==2.3.1,plyer,requests,pycryptodome,pyjnius
 
 # ---------------------------- Android
 android.archs = arm64-v8a

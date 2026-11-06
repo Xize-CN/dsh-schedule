@@ -47,7 +47,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import crashlog  # noqa: E402
 crashlog.install()
 
-from schedule_data import ScheduleModel, Session, make_client  # noqa: E402
+from schedule_data import (ScheduleModel, Session, Settings,  # noqa: E402
+                           make_client)
 from fonts_setup import register_cjk_font  # noqa: E402
 
 FONT_PATH = None
@@ -62,6 +63,12 @@ def _font_name() -> str:
     return "Roboto" if FONT_PATH else "Roboto"
 
 
+def _is_android_runtime() -> bool:
+    """是否运行在 Android 上（桌面调试时返回 False）。"""
+    return ("ANDROID_ARGUMENT" in os.environ
+            or "ANDROID_PRIVATE" in os.environ)
+
+
 WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
 
 # 版本号：与 buildozer.spec 的 version 保持一致，显示在登录页的测试版标识上
@@ -73,13 +80,99 @@ PALETTE = [
     (0.82, 0.32, 0.60), (0.40, 0.58, 0.29), (0.45, 0.47, 0.55),
 ]
 
-# 配色常量
-C_BG = (0.97, 0.975, 0.985, 1)
-C_TEXT = (0.12, 0.14, 0.2, 1)
-C_SUB = (0.45, 0.48, 0.55, 1)
-C_HINT = (0.6, 0.62, 0.68, 1)
-C_CARD = (1, 1, 1, 1)
-C_ACCENT = (0.26, 0.53, 0.96, 1)
+# 配色：两套主题 + 动态解析
+#
+# 界面里到处写的是 TH.TEXT / TH.BG 这类名字。为了支持主题切换又不改动
+# 上百处引用，这里不用模块级常量，而用一个轻量对象按当前主题解析。
+# 注意：读取颜色必须发生在「构建控件时」，切换主题后需要重建界面
+# （见 ScheduleApp.apply_appearance）。
+_THEMES = {
+    "light": {
+        "BG": (0.97, 0.975, 0.985, 1),
+        "TEXT": (0.12, 0.14, 0.2, 1),
+        "SUB": (0.45, 0.48, 0.55, 1),
+        "HINT": (0.6, 0.62, 0.68, 1),
+        "CARD": (1, 1, 1, 1),
+        "ACCENT": (0.26, 0.53, 0.96, 1),
+        "LINE": (0.90, 0.91, 0.93, 1),
+        "PANEL": (0.97, 0.975, 0.985, 1),
+        "CHIP": (0.93, 0.95, 1, 1),
+        "CHIP_TEXT": (0.45, 0.48, 0.55, 1),
+    },
+    "dark": {
+        "BG": (0.09, 0.10, 0.13, 1),
+        "TEXT": (0.92, 0.93, 0.96, 1),
+        "SUB": (0.62, 0.65, 0.72, 1),
+        "HINT": (0.46, 0.49, 0.56, 1),
+        "CARD": (0.14, 0.15, 0.19, 1),
+        "ACCENT": (0.36, 0.62, 1.0, 1),
+        "LINE": (0.22, 0.24, 0.29, 1),
+        "PANEL": (0.12, 0.13, 0.17, 1),
+        "CHIP": (0.18, 0.20, 0.26, 1),
+        "CHIP_TEXT": (0.68, 0.72, 0.80, 1),
+    },
+}
+
+
+class _Theme:
+    """按当前主题解析颜色名。用法与原来的 TH.TEXT 完全一致。"""
+
+    def __init__(self):
+        self.mode = "light"      # 实际生效的 light / dark
+
+    def get(self, key: str):
+        return _THEMES[self.mode].get(key, (1, 0, 1, 1))
+
+    # 兼容原有写法
+    @property
+    def BG(self):
+        return self.get("BG")
+
+    @property
+    def TEXT(self):
+        return self.get("TEXT")
+
+    @property
+    def SUB(self):
+        return self.get("SUB")
+
+    @property
+    def HINT(self):
+        return self.get("HINT")
+
+    @property
+    def CARD(self):
+        return self.get("CARD")
+
+    @property
+    def ACCENT(self):
+        return self.get("ACCENT")
+
+    @property
+    def LINE(self):
+        return self.get("LINE")
+
+    @property
+    def PANEL(self):
+        return self.get("PANEL")
+
+    @property
+    def CHIP(self):
+        return self.get("CHIP")
+
+    @property
+    def CHIP_TEXT(self):
+        return self.get("CHIP_TEXT")
+
+
+TH = _Theme()
+
+C_BG = TH.BG
+C_TEXT = TH.TEXT
+C_SUB = TH.SUB
+C_HINT = TH.HINT
+C_CARD = TH.CARD
+C_ACCENT = TH.ACCENT
 
 
 def course_color(name: str):
@@ -93,8 +186,10 @@ class RoundedBox(Widget):
     铺满自身（除非它显式设置了 size_hint）。
     """
 
-    def __init__(self, bg=C_CARD, radius=dp(12), border=None, **kw):
+    def __init__(self, bg=None, radius=dp(12), border=None, **kw):
         super().__init__(**kw)
+        if bg is None:
+            bg = TH.CARD        # 运行时取值，跟随主题
         self._bg = bg
         self._radius = radius
         self._border = border
@@ -128,8 +223,12 @@ class RoundedBox(Widget):
                 self.x, self.y, self.width, self.height, self._radius)
 
 
-def label(text="", size=14, bold=False, color=C_TEXT, halign="left",
+def label(text="", size=14, bold=False, color=None, halign="left",
           valign="middle", **kw):
+    # color 默认值不能写成 color=TH.TEXT —— 那是函数定义时求值，
+    # 主题切换后不会更新。必须在调用时取。
+    if color is None:
+        color = TH.TEXT
     lbl = Label(text=text, font_size=dp(size), color=color,
                 halign=halign, valign=valign, **kw)
     if bold:
@@ -149,7 +248,7 @@ class LessonCard(Widget):
         r, g, b = course_color(lesson.name)
 
         with self.canvas.before:
-            Color(1, 1, 1, 1)
+            Color(*TH.CARD)
             self._bg = RoundedRectangle(radius=[dp(7)])
             Color(r, g, b, 1)
             self._bar = RoundedRectangle(radius=[dp(2)])
@@ -157,38 +256,38 @@ class LessonCard(Widget):
             self._tint = RoundedRectangle(radius=[dp(7)])
         self.bind(pos=self._sync, size=self._sync)
 
-        self._box = RelativeLayout(size_hint=(None, None))
-        self._name = label(lesson.name, size=12, bold=True, color=C_TEXT,
+        # 列宽约 77dp、单节课高度约 52dp。实测在这个尺寸下，
+        # 「课程名 + 教室 + 时间」三行即使坐标分开，字号 8pt 时
+        # 视觉上仍会粘连（行距不足）。因此改为：
+        #   课程名（10pt，可换行，占主要空间）
+        #   底部一行（8pt）：时间 · 教室，过长自动省略
+        #
+        # Label 直接挂在卡片上并用绝对坐标，避免 RelativeLayout 叠加偏移。
+        self._name = label(lesson.name, size=10, bold=True, color=TH.TEXT,
                            halign="left", valign="top")
         self._name.size_hint = (None, None)
-        self._box.add_widget(self._name)
+        self.add_widget(self._name)
 
         self._loc = None
         self._tea = None
         self._time = None
         if not compact:
-            if lesson.teacher:
-                self._tea = label(lesson.teacher, size=9, color=(0.52, 0.55, 0.62, 1),
-                                  halign="left", valign="top",
-                                  shorten=True, shorten_from="right")
-                self._tea.size_hint = (None, None)
-                self._box.add_widget(self._tea)
+            # 只有一行放辅助信息，列宽约 64dp（含内边距后），
+            # 时间占 5 字符约 25dp，剩下约 39dp 能给教室。
+            # 用 7pt 让教室至少能显示两三个字。
+            tail = f"{lesson.start:%H:%M}"
             if lesson.location:
-                self._loc = label(lesson.location, size=9, color=C_SUB,
-                                  halign="left", valign="top",
-                                  shorten=True, shorten_from="right")
-                self._loc.size_hint = (None, None)
-                self._box.add_widget(self._loc)
-            self._time = label(f"{lesson.start:%H:%M}-{lesson.end:%H:%M}",
-                               size=9, color=C_HINT,
-                               halign="left", valign="top")
+                tail += f" {lesson.location}"
+            self._time = label(tail, size=7, color=TH.SUB,
+                               halign="left", valign="middle",
+                               shorten=True, shorten_from="right")
             self._time.size_hint = (None, None)
-            self._box.add_widget(self._time)
+            self.add_widget(self._time)
 
-        self.add_widget(self._box)
         self._sync()
 
     def _sync(self, *_):
+        """按绝对坐标排布背景与文字。"""
         self._bg.pos = self.pos
         self._bg.size = self.size
         self._tint.pos = self.pos
@@ -196,40 +295,155 @@ class LessonCard(Widget):
         self._bar.pos = (self.x, self.y)
         self._bar.size = (dp(3), self.height)
 
-        pad_l, pad_r, pad_t, pad_b = dp(8), dp(4), dp(3), dp(3)
+        # 左内边距要避开左侧色条（3dp）+ 一点留白
+        pad_l, pad_r, pad_t, pad_b = dp(6), dp(3), dp(3), dp(2)
         w = max(1, self.width - pad_l - pad_r)
         h = max(1, self.height - pad_t - pad_b)
-        self._box.pos = (self.x + pad_l, self.y + pad_b)
-        self._box.size = (w, h)
+        base_x = self.x + pad_l
+        base_y = self.y + pad_b
 
-        # 自下而上排布：时间 → 教室 → 教师 → 课程名（占剩余高度）
+        # 底部一行放「时间 教室」，课程名占其余空间。
+        # 全部使用绝对坐标：Label 直接挂在卡片上，不放进
+        # RelativeLayout（那会再叠加一次父容器偏移，导致错位）。
+        line = dp(14)
+
         y = 0
-        line = dp(11)
-        if self._time is not None:
+        if self._time is not None and self._time.text:
             self._time.text_size = (w, None)
             self._time.size = (w, line)
-            self._time.pos = (0, y)
+            self._time.pos = (base_x, base_y + y)
             y += line
-        if self._loc is not None:
-            self._loc.text_size = (w, None)
-            self._loc.size = (w, line)
-            self._loc.pos = (0, y)
-            y += line
-        if self._tea is not None:
-            self._tea.text_size = (w, None)
-            self._tea.size = (w, line)
-            self._tea.pos = (0, y)
-            y += line
+
         self._name.text_size = (w, None)
-        self._name.size = (w, max(dp(14), h - y))
-        self._name.pos = (0, y)
+        self._name.size = (w, max(dp(20), h - y))
+        self._name.pos = (base_x, base_y + y)
+
+    def on_touch_down(self, touch):
+        """点击卡片弹出课程详情。
+
+        只在按下并抬起都落在卡片内时才算点击（避免滑动误触）；
+        返回 True 吃掉事件，防止穿透到底层容器。
+        """
+        if not self.collide_point(*touch.pos):
+            return False
+        touch.grab(self)
+        self._pressed = True
+        return True
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is not self:
+            return False
+        touch.ungrab(self)
+        if getattr(self, "_pressed", False) and self.collide_point(*touch.pos):
+            self._pressed = False
+            self.show_detail()
+            return True
+        self._pressed = False
+        return False
+
+    def show_detail(self):
+        """弹出该课程详情：课名、教师、时间（含教室与节次）。"""
+        try:
+            from kivy.uix.popup import Popup
+
+            ls = self.lesson
+            r, g, b = course_color(ls.name)
+
+            content = BoxLayout(orientation="vertical", padding=dp(12),
+                                spacing=dp(6))
+
+            from kivy.graphics import Color as _Color, Rectangle as _Rect
+            with content.canvas.before:
+                _Color(*TH.PANEL)
+                bg = _Rect(pos=content.pos, size=content.size)
+            content.bind(pos=lambda w, v: setattr(bg, "pos", v),
+                         size=lambda w, v: setattr(bg, "size", v))
+
+            # 顶部色条，与卡片颜色呼应
+            bar = Widget(size_hint_y=None, height=dp(4))
+            with bar.canvas.before:
+                _Color(r, g, b, 1)
+                br = RoundedRectangle(radius=[dp(2)])
+            bar.bind(pos=lambda w, v: setattr(br, "pos", v),
+                     size=lambda w, v: setattr(br, "size", v))
+            content.add_widget(bar)
+
+            content.add_widget(label(ls.name, size=17, bold=True,
+                                     color=TH.TEXT, halign="left",
+                                     size_hint_y=None, height=dp(34)))
+
+            def row(k, v):
+                if not v:
+                    return
+                box = BoxLayout(size_hint_y=None, height=dp(26), spacing=dp(6))
+                box.add_widget(label(k, size=12, color=TH.HINT,
+                                     halign="left", size_hint_x=0.28))
+                vl = label(v, size=12, color=TH.SUB, halign="left",
+                           valign="middle")
+                box.add_widget(vl)
+                content.add_widget(box)
+
+            row("教师", ls.teacher)
+            row("时间", f"{ls.start:%H:%M} - {ls.end:%H:%M}")
+            row("教室", ls.location)
+            row("节次", f"第 {ls.begin}-{ls.begin + max(1, ls.length) - 1} 节")
+            row("周次", f"第 {ls.week} 周")
+
+            content.add_widget(Widget(size_hint_y=None, height=dp(4)))
+
+            close_b = FlatButton(text="关闭", bg=TH.CHIP, fg=TH.TEXT,
+                                 size_hint_y=None, height=dp(42))
+            content.add_widget(close_b)
+
+            popup = Popup(title="", content=content, size_hint=(0.86, None),
+                          height=dp(340), auto_dismiss=True,
+                          separator_color=TH.LINE)
+            close_b.bind(on_release=lambda *a: popup.dismiss())
+            popup.open()
+        except Exception:
+            crashlog.write("显示课程详情失败:\n" + traceback.format_exc())
+        self._bg.pos = self.pos
+        self._bg.size = self.size
+        self._tint.pos = self.pos
+        self._tint.size = self.size
+        self._bar.pos = (self.x, self.y)
+        self._bar.size = (dp(3), self.height)
+
+        # 左内边距要避开左侧色条（3dp）+ 一点留白
+        pad_l, pad_r, pad_t, pad_b = dp(6), dp(3), dp(3), dp(2)
+        w = max(1, self.width - pad_l - pad_r)
+        h = max(1, self.height - pad_t - pad_b)
+        base_x = self.x + pad_l
+        base_y = self.y + pad_b
+
+        # 自上而下：底部一行放「时间 · 教室」，课程名占其余空间。
+        #
+        # 全部使用绝对坐标。之前把 Label 放进 RelativeLayout 并设
+        # pos=(0,y)，RelativeLayout 会再叠加自身偏移，导致文字画到
+        # 别的位置（看起来重叠）。卡片本身就是 Widget，直接按屏幕
+        # 坐标摆放最可靠。
+        line = dp(14)
+        w_name = w
+
+        y = 0
+        if self._time is not None and self._time.text:
+            self._time.text_size = (w, None)
+            self._time.size = (w, line)
+            self._time.pos = (base_x, base_y + y)
+            y += line
+
+        self._name.text_size = (w_name, None)
+        self._name.size = (w_name, max(dp(20), h - y))
+        self._name.pos = (base_x, base_y + y)
 
 
 class FlatButton(Button):
     """圆角填充按钮。"""
 
-    def __init__(self, text="", bg=C_ACCENT, fg=(1, 1, 1, 1), radius=dp(10), **kw):
+    def __init__(self, text="", bg=None, fg=(1, 1, 1, 1), radius=dp(10), **kw):
         super().__init__(text=text, **kw)
+        if bg is None:
+            bg = TH.ACCENT      # 延迟到构造时取，才能跟随主题
         self.background_normal = ""
         self.background_down = ""
         self.background_color = (0, 0, 0, 0)
@@ -276,7 +490,7 @@ class LoginScreen(Screen):
         badge_row.add_widget(badge)
         root.add_widget(badge_row)
 
-        root.add_widget(label("登录后课表保存在本机", size=12, color=C_SUB,
+        root.add_widget(label("登录后课表保存在本机", size=12, color=TH.SUB,
                               halign="center", size_hint_y=None, height=dp(22)))
 
         # 账号安全说明：对方输入自己账号前最关心的信息
@@ -294,16 +508,16 @@ class LoginScreen(Screen):
         self.phone = TextInput(
             hint_text="手机号", multiline=False, input_type="number",
             size_hint_y=None, height=dp(48), font_size=dp(15),
-            background_normal="", background_color=(1, 1, 1, 1),
-            foreground_color=C_TEXT, cursor_color=C_ACCENT,
+            background_normal="", background_color=TH.CARD,
+            foreground_color=TH.TEXT, cursor_color=TH.ACCENT,
             padding=[dp(12), dp(14), dp(12), dp(12)])
         root.add_widget(self.phone)
 
         self.pwd = TextInput(
             hint_text="密码", multiline=False, password=True,
             size_hint_y=None, height=dp(48), font_size=dp(15),
-            background_normal="", background_color=(1, 1, 1, 1),
-            foreground_color=C_TEXT, cursor_color=C_ACCENT,
+            background_normal="", background_color=TH.CARD,
+            foreground_color=TH.TEXT, cursor_color=TH.ACCENT,
             padding=[dp(12), dp(14), dp(12), dp(12)])
         root.add_widget(self.pwd)
 
@@ -325,7 +539,7 @@ class LoginScreen(Screen):
                 hint = f"日志: {crashlog.log_path()}"
         except Exception:
             pass
-        h = label(hint, size=8, color=C_HINT, halign="center",
+        h = label(hint, size=8, color=TH.HINT, halign="center",
                   size_hint_y=None, height=dp(30))
         root.add_widget(h)
         root.add_widget(Widget())
@@ -390,93 +604,95 @@ class WeekView(Widget):
                         pos=(self.x + col_w * i + dp(1), self.y),
                         size=(col_w - dp(2), h), radius=[dp(4)])
             # 横向分隔线
-            Color(0.90, 0.91, 0.93, 1)
+            Color(*TH.LINE)
             for i in range(1, n_sec):
                 y = self.y + h - (h / n_sec) * i
                 Line(points=[self.x + dp(16), y, self.right, y], width=dp(0.6))
 
 
 class WeekScreen(Widget):
-    """一整周课表：可滚动的网格与卡片。"""
+    """一整周课表：节次轴固定在左，7 天平分剩余宽度。
+
+    布局说明（与旧版差异）：
+      - 旧版用 ScrollView 横向滚动 7 列（每列固定 100dp，手机放不下）。
+      - 现在**去掉横向滚动**：7 天按可用宽度平分，全周一眼看全。
+        节次轴不再参与滚动，永远贴在左侧。
+      - 没有 ScrollView 后，之前那些「钉住 scroll_x 防止漂移」的逻辑
+        一并删除——没有滚动就没有漂移。
+    """
+
+    # 节次轴宽度（含左右留白）
+    AXIS_W = dp(14)
+    # 列间与行间的缝
+    GAP = dp(2)
+    # 表头高度
+    HEAD_H = dp(24)
+    # 单节行高
+    ROW_H = dp(52)
 
     def __init__(self, **kw):
         super().__init__(**kw)
         self.offset = 0
         self._cards = []
-        self._suppress_scroll = False
-        # 渲染后短时间内的「钉住」状态，见 render() / _pin_tick()
-        self._pin_until = 0.0
-        self._user_touched = False
-
-        # ScrollView 必须作为子控件挂进来，否则不会获得尺寸也不会绘制。
-        # 只允许横向滚动：7 列在手机上放不下需要左右滑动，
-        # 但纵向固定显示全部节次（内容高度已等于控件高度，纵向本无可滚动空间，
-        # 关闭后也避免误触时上下抖动）。
-        self.sv = ScrollView(do_scroll_x=True, do_scroll_y=False,
-                             scroll_x=0, scroll_y=1,
-                             bar_width=dp(2), pos=self.pos, size=self.size)
+        # 内容容器：不用 ScrollView，直接铺满本控件
         self.host = FloatLayout(size_hint=(None, None),
-                                size=(dp(800), dp(600)))
-        self.sv.add_widget(self.host)
-        self.add_widget(self.sv)
+                                size=(dp(400), dp(600)))
+        self.add_widget(self.host)
         self.bind(pos=self._layout, size=self._layout)
 
     def _layout(self, *_):
-        self.sv.pos = self.pos
-        self.sv.size = self.size
-        if time.time() <= self._pin_until and not self._user_touched:
-            self.sv.scroll_x = 0
-        self.sv.scroll_y = 1
+        self.host.pos = self.pos
+        self.host.size = self.size
+        # 列宽由可用宽度算出，尺寸变化（首次布局、旋转屏幕）需重排
+        if getattr(self, "model", None) is not None:
+            self.render()
 
     def on_touch_down(self, touch):
-        # 用户一触摸就停止干预，保证手动滑动不受影响
-        if self.collide_point(*touch.pos):
-            self._user_touched = True
         return super().on_touch_down(touch)
 
     def build_layout(self, model):
         self.model = model
-        self.host.clear_widgets()
-        self._cards = []
         self.render()
+
+    def _metrics(self):
+        """按当前宽度计算列宽等几何参数，保证 7 列正好铺满。"""
+        m = getattr(self, "model", None)
+        n_sec = max(1, len(m.section_times)) if m else 12
+        avail = max(dp(240), self.width if self.width > 10 else dp(360))
+        col_w = (avail - self.AXIS_W - self.GAP * 7) / 7.0
+        col_w = max(dp(30), col_w)
+        grid_h = self.ROW_H * n_sec
+        return n_sec, col_w, grid_h
 
     def render(self):
         m = getattr(self, "model", None)
         if not m:
             return
 
-        # 列表几何参数：表头与网格共用同一套，保证严格对齐
-        n_sec = max(1, len(m.section_times))
-        axis_w = dp(20)
-        col_w = dp(100)
-        gap = dp(3)
-        row_h = dp(54)
-        head_h = dp(22)
-        grid_h = row_h * n_sec
-        total_w = axis_w + (col_w + gap) * 7 + dp(4)
+        n_sec, col_w, grid_h = self._metrics()
+        axis_w = self.AXIS_W
+        gap = self.GAP
+        row_h = self.ROW_H
+        head_h = self.HEAD_H
+        total_w = axis_w + (col_w + gap) * 7
         total_h = head_h + grid_h
+        grid_origin_y = head_h       # 网格区域从表头下方开始
 
         today = date.today()
         monday = m.week_monday(self.offset)
 
-        # 关键顺序：先锁定 host 尺寸，再清空并重新填充。
-        # 若先 clear_widgets()，host 会短暂变成 0 尺寸，
-        # ScrollView 据此重算 scroll_x，导致画面跳动。
-        old_w = self.host.width
         self.host.size = (total_w, total_h)
-        self._suppress_scroll = True
         self.host.clear_widgets()
         self._cards = []
 
-        # ---- 星期表头（与列同宽、同 x 偏移）
-        # 放在 host 内，因此横向滚动时和下面的列一起移动，不会错位。
+        # ---- 星期表头（不随任何滚动，直接铺在顶部）
         for i in range(7):
             day = monday + timedelta(days=i)
             is_today = (day == today)
             x = axis_w + (col_w + gap) * i
             hl = label(WEEKDAYS[i], size=11,
                        bold=is_today,
-                       color=C_ACCENT if is_today else C_HINT,
+                       color=TH.ACCENT if is_today else TH.HINT,
                        halign="center", valign="middle")
             hl.size_hint = (None, None)
             hl.size = (col_w, head_h)
@@ -488,16 +704,16 @@ class WeekScreen(Widget):
         sep = Widget(size_hint=(None, None), size=(total_w, dp(1)),
                      pos=(0, grid_h - dp(1)))
         with sep.canvas.before:
-            Color(0.90, 0.91, 0.93, 1)
+            Color(*TH.LINE)
             RoundedRectangle(pos=(0, grid_h - dp(1)),
                              size=(total_w, dp(1)))
         self.host.add_widget(sep)
 
-        # ---- 节次轴
+        # ---- 节次轴（固定在左侧，不参与横向排布）
         for i in range(n_sec):
-            lbl = label(str(i + 1), size=9, color=C_HINT, halign="right")
+            lbl = label(str(i + 1), size=9, color=TH.HINT, halign="right")
             lbl.size_hint = (None, None)
-            lbl.size = (axis_w - dp(4), row_h)
+            lbl.size = (axis_w - dp(2), row_h)
             lbl.pos = (0, grid_h - row_h * (i + 1))
             self.host.add_widget(lbl)
 
@@ -517,38 +733,12 @@ class WeekScreen(Widget):
             for ls in m.on_day(day):
                 top = grid_h - row_h * (ls.begin - 1)
                 h = row_h * max(1, ls.length) - dp(2)
-                card = LessonCard(ls, compact=(ls.length == 1))
+                card = LessonCard(ls, compact=(ls.length <= 1))
                 card.size_hint = (None, None)
                 card.size = (col_w, h)
                 card.pos = (x, top - h)
                 self.host.add_widget(card)
                 self._cards.append(card)
-
-        # 重建 host 后，ScrollView 会根据新旧尺寸比例重算 scroll_x：
-        # 实测先跳到 +1.0 以上，稍后又漂成 -0.13，表现为画面横向跳动。
-        # 在接下来 1.5 秒内持续把位置钉在 0（仅当用户未触摸时），
-        # 覆盖 Kivy 分散在多帧里完成的布局；之后不再干预。
-        self._pin_until = time.time() + 1.5
-        self._user_touched = False
-        self._reset_scroll()
-        Clock.schedule_interval(self._pin_tick, 0.05)
-
-    def _pin_tick(self, dt):
-        if self._user_touched or time.time() > self._pin_until:
-            Clock.unschedule(self._pin_tick)
-            return
-        try:
-            if self.sv.scroll_x != 0:
-                self.sv.scroll_x = 0
-        except Exception:
-            Clock.unschedule(self._pin_tick)
-
-    def _reset_scroll(self):
-        try:
-            self.sv.scroll_x = 0
-            self.sv.scroll_y = 1
-        except Exception:
-            pass
 
     def shift(self, d):
         self.offset += d
@@ -580,13 +770,15 @@ class MainScreen(Screen):
         top.bind(size=_fix_title_width, width=_fix_title_width)
         top.add_widget(title_lbl)
 
-        self.sync_btn = Button(text="刷新", size_hint=(None, None),
-                               size=(dp(60), dp(32)), font_size=dp(13),
+        # 更多操作入口：刷新 / 清除本地缓存 收进二级菜单，
+        # 避免顶栏按钮越加越多。
+        self.sync_btn = Button(text="···", size_hint=(None, None),
+                               size=(dp(60), dp(32)), font_size=dp(16),
                                background_normal="",
                                background_color=(0.26, 0.53, 0.96, 0.12),
-                               color=C_ACCENT)
+                               color=TH.ACCENT)
         self.sync_btn.pos_hint = {"right": 0.96, "center_y": 0.5}
-        self.sync_btn.bind(on_release=lambda *a: self.do_sync())
+        self.sync_btn.bind(on_release=lambda *a: self.open_menu())
         top.add_widget(self.sync_btn)
 
         root.add_widget(top)
@@ -602,7 +794,7 @@ class MainScreen(Screen):
         nb = BoxLayout(size_hint_y=None, height=dp(56),
                        padding=(dp(14), dp(2), dp(14), dp(6)))
         bar = RoundedBox(bg=(0.26, 0.53, 0.96, 0.10))
-        self.next_lbl = label("", size=12, color=C_TEXT, halign="center",
+        self.next_lbl = label("", size=12, color=TH.TEXT, halign="center",
                               valign="middle", shorten=True, shorten_from="right")
         self.next_lbl.padding_x = dp(12)
         self.next_lbl.size_hint = (1, 1)
@@ -620,26 +812,22 @@ class MainScreen(Screen):
         # 那些字符会渲染成空白，看起来像按钮没有图标。
         nav = BoxLayout(size_hint_y=None, height=dp(36),
                         padding=(dp(10), 0), spacing=dp(4))
-        prev_btn = FlatButton(text="<", bg=(0.92, 0.94, 0.97, 1), fg=C_TEXT,
+        prev_btn = FlatButton(text="<", bg=TH.CHIP, fg=TH.TEXT,
                               size_hint_x=None, width=dp(44))
         prev_btn.font_size = dp(18)
         prev_btn.bind(on_release=lambda *a: self._shift(-1))
         nav.add_widget(prev_btn)
         self.title = label("", size=13, bold=True, halign="center")
         nav.add_widget(self.title)
-        next_btn = FlatButton(text=">", bg=(0.92, 0.94, 0.97, 1), fg=C_TEXT,
+        next_btn = FlatButton(text=">", bg=TH.CHIP, fg=TH.TEXT,
                               size_hint_x=None, width=dp(44))
         next_btn.font_size = dp(18)
         next_btn.bind(on_release=lambda *a: self._shift(1))
         nav.add_widget(next_btn)
         root.add_widget(nav)
 
-        # 星期表头与课表一起放进 WeekScreen 的滚动内容里，
-        # 这样横向滚动时表头跟着列一起移动，始终保持对齐。
-        # （之前表头放在 ScrollView 外面，滚动后就和列错位了。）
-        # 尺寸同步由 WeekScreen 自己的 _layout 处理，勿在此重复绑定，
-        # 否则一次布局会触发两次 sv.size 赋值，ScrollView 多次重算
-        # scroll_x 从而出现跳动。
+        # 星期表头与网格都在 WeekScreen 内部，由同一个 host 承载，
+        # 7 列按可用宽度平分，不再横向滚动。
         self.week = WeekScreen()
         root.add_widget(self.week)
 
@@ -701,6 +889,277 @@ class MainScreen(Screen):
         else:
             self.next_lbl.text = "本学期已无后续课程"
 
+    def open_menu(self):
+        """顶部「···」的二级菜单：刷新 / 外观 / 日志 / 清除缓存。"""
+        try:
+            from kivy.uix.popup import Popup
+
+            content = BoxLayout(orientation="vertical", padding=dp(10),
+                                spacing=dp(8))
+
+            # 弹窗默认深色底，这里铺主题面板色，保证按钮与文字可读
+            from kivy.graphics import Color as _Color, Rectangle as _Rect
+            with content.canvas.before:
+                _Color(*TH.PANEL)
+                bg = _Rect(pos=content.pos, size=content.size)
+            content.bind(pos=lambda w, v: setattr(bg, "pos", v),
+                         size=lambda w, v: setattr(bg, "size", v))
+
+            content.add_widget(label("更多操作", size=14, bold=True,
+                                     color=TH.TEXT, halign="center",
+                                     size_hint_y=None, height=dp(30)))
+
+            refresh_b = FlatButton(text="刷新课表", size_hint_y=None,
+                                   height=dp(44))
+            theme_b = FlatButton(text="外观 · " + self._appearance_label(),
+                                 bg=TH.CHIP, fg=TH.TEXT,
+                                 size_hint_y=None, height=dp(44))
+            log_b = FlatButton(text="导出日志",
+                               bg=TH.CHIP, fg=TH.ACCENT,
+                               size_hint_y=None, height=dp(44))
+            clear_b = FlatButton(text="清除本地缓存",
+                                 bg=TH.CHIP, fg=(0.85, 0.28, 0.30, 1),
+                                 size_hint_y=None, height=dp(44))
+            cancel_b = FlatButton(text="取消", bg=TH.CHIP,
+                                  fg=TH.SUB, size_hint_y=None, height=dp(40))
+            content.add_widget(refresh_b)
+            content.add_widget(theme_b)
+            content.add_widget(log_b)
+            content.add_widget(clear_b)
+            content.add_widget(cancel_b)
+
+            popup = Popup(title="", content=content, size_hint=(0.86, None),
+                          height=dp(330), auto_dismiss=True,
+                          separator_color=TH.LINE)
+
+            def _refresh(*_):
+                popup.dismiss()
+                self.do_sync()
+
+            def _clear(*_):
+                popup.dismiss()
+                self.confirm_clear_cache()
+
+            def _log(*_):
+                popup.dismiss()
+                self.share_log()
+
+            def _theme(*_):
+                popup.dismiss()
+                self.open_appearance_menu()
+
+            refresh_b.bind(on_release=_refresh)
+            theme_b.bind(on_release=_theme)
+            log_b.bind(on_release=_log)
+            clear_b.bind(on_release=_clear)
+            cancel_b.bind(on_release=lambda *a: popup.dismiss())
+            popup.open()
+        except Exception:
+            crashlog.write("打开菜单失败:\n" + traceback.format_exc())
+            # 退化：直接刷新，保证核心功能可用
+            self.do_sync()
+
+    def _appearance_label(self) -> str:
+        """当前外观的中文描述。"""
+        try:
+            mode = App.get_running_app().settings.appearance
+        except Exception:
+            mode = "system"
+        return {"system": "跟随系统", "light": "白天", "dark": "黑夜"}.get(
+            mode, "跟随系统")
+
+    def open_appearance_menu(self):
+        """外观选择：跟随系统 / 白天 / 黑夜。"""
+        try:
+            from kivy.uix.popup import Popup
+
+            app = App.get_running_app()
+            cur = app.settings.appearance
+
+            content = BoxLayout(orientation="vertical", padding=dp(10),
+                                spacing=dp(8))
+            from kivy.graphics import Color as _Color, Rectangle as _Rect
+            with content.canvas.before:
+                _Color(*TH.PANEL)
+                bg = _Rect(pos=content.pos, size=content.size)
+            content.bind(pos=lambda w, v: setattr(bg, "pos", v),
+                         size=lambda w, v: setattr(bg, "size", v))
+
+            content.add_widget(label("外观", size=14, bold=True,
+                                     color=TH.TEXT, halign="center",
+                                     size_hint_y=None, height=dp(30)))
+
+            popup = Popup(title="", content=content, size_hint=(0.86, None),
+                          height=dp(310), auto_dismiss=True,
+                          separator_color=TH.LINE)
+
+            def make_pick(value, text):
+                is_cur = (value == cur)
+                b = FlatButton(
+                    text=("✓ " if is_cur else "   ") + text,
+                    bg=TH.CHIP if not is_cur else TH.ACCENT,
+                    fg=TH.ACCENT if not is_cur else (1, 1, 1, 1),
+                    size_hint_y=None, height=dp(44))
+
+                def _pick(*_):
+                    popup.dismiss()
+                    try:
+                        app.apply_appearance(value)
+                    except Exception:
+                        crashlog.write("应用外观失败:\n" + traceback.format_exc())
+                b.bind(on_release=_pick)
+                return b
+
+            content.add_widget(make_pick("system", "跟随系统"))
+            content.add_widget(make_pick("light", "白天"))
+            content.add_widget(make_pick("dark", "黑夜"))
+
+            cancel_b = FlatButton(text="取消", bg=TH.CHIP, fg=TH.SUB,
+                                  size_hint_y=None, height=dp(40))
+            cancel_b.bind(on_release=lambda *a: popup.dismiss())
+            content.add_widget(cancel_b)
+            popup.open()
+        except Exception:
+            crashlog.write("打开外观菜单失败:\n" + traceback.format_exc())
+
+    def share_log(self):
+        """把运行日志用系统分享面板发出去。
+
+        实现取舍：
+          - 不走「生成 .txt + ACTION_SEND 附件」，因为那需要
+            FileProvider（<provider> + file_paths.xml），而
+            buildozer/python-for-android 对自定义 ContentProvider
+            支持很弱，容易在打包阶段失败。
+          - 改用 EXTRA_TEXT 直接分享文本：无需任何权限、
+            无需额外配置，用户可在微信/QQ/邮件里直接粘贴发送。
+          - 文本较长时可能被目标 App 截断，因此同时在应用私有目录
+            留一份完整备份，并在分享文本里注明版本与时间。
+        """
+        try:
+            import datetime as _dt
+            src = crashlog.log_path()
+            text = ""
+            if os.path.exists(src):
+                with open(src, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            if not text.strip():
+                text = "（暂无日志）"
+
+            stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            header = (f"学习通课表 运行日志\n"
+                      f"导出时间: {stamp}\n"
+                      f"版本: {APP_VERSION}\n"
+                      f"{'-' * 30}\n")
+            body = header + text
+
+            # 桌面调试：没有系统分享面板，写到数据目录并提示路径
+            if not _is_android_runtime():
+                from schedule_data import app_data_dir
+                fn = _dt.datetime.now().strftime("log_%Y%m%d_%H%M%S.txt")
+                out = os.path.join(app_data_dir(), fn)
+                with open(out, "w", encoding="utf-8") as f:
+                    f.write(body)
+                crashlog.write(f"日志已导出: {out}")
+                self.toast(f"已导出到 {fn}")
+                return
+
+            from jnius import autoclass, cast
+            from android import mActivity
+
+            # 控制单次分享长度，避免目标 App 截断或卡顿
+            limit = 8000
+            shared = body
+            if len(shared) > limit:
+                shared = (shared[:limit]
+                          + f"\n\n...（已截断，完整日志共 {len(text)} 字符）")
+
+            # 同时存一份完整副本，便于以后取
+            try:
+                from schedule_data import app_data_dir
+                fn = _dt.datetime.now().strftime("log_%Y%m%d_%H%M%S.txt")
+                with open(os.path.join(app_data_dir(), fn), "w",
+                          encoding="utf-8") as f:
+                    f.write(body)
+            except Exception:
+                pass
+
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            activity = PythonActivity.mActivity or mActivity
+            Intent = autoclass("android.content.Intent")
+            String = autoclass("java.lang.String")
+
+            intent = Intent(Intent.ACTION_SEND)
+            intent.setType(str("text/plain"))
+            intent.putExtra(Intent.EXTRA_SUBJECT,
+                            cast("java.lang.CharSequence", String("课表日志")))
+            intent.putExtra(Intent.EXTRA_TEXT,
+                            cast("java.lang.CharSequence", String(shared)))
+            chooser = Intent.createChooser(
+                intent, cast("java.lang.CharSequence", String("分享日志")))
+            activity.startActivity(chooser)
+            crashlog.write("日志已通过系统分享发出")
+        except Exception:
+            crashlog.write("分享日志失败:\n" + traceback.format_exc())
+            self.toast("分享失败，详情见日志")
+
+    def confirm_clear_cache(self):
+        """清除本地缓存前二次确认。"""
+        try:
+            from kivy.uix.popup import Popup
+
+            content = BoxLayout(orientation="vertical", padding=dp(10),
+                                spacing=dp(6))
+
+            from kivy.graphics import Color as _Color, Rectangle as _Rect
+            with content.canvas.before:
+                _Color(*TH.PANEL)
+                bg = _Rect(pos=content.pos, size=content.size)
+            content.bind(pos=lambda w, v: setattr(bg, "pos", v),
+                         size=lambda w, v: setattr(bg, "size", v))
+
+            content.add_widget(label("清除本地缓存？", size=15, bold=True,
+                                     color=TH.TEXT, halign="center",
+                                     size_hint_y=None, height=dp(30)))
+            content.add_widget(label(
+                "将删除本机保存的课表与登录状态。\n"
+                "再次打开时需要重新登录。",
+                size=11, color=TH.SUB, halign="center", valign="top",
+                size_hint_y=None, height=dp(44)))
+
+            btns = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+            cancel_b = FlatButton(text="取消", bg=TH.CHIP,
+                                  fg=TH.TEXT)
+            ok_b = FlatButton(text="确定清除", bg=(0.91, 0.34, 0.35, 1))
+            btns.add_widget(cancel_b)
+            btns.add_widget(ok_b)
+            content.add_widget(btns)
+
+            popup = Popup(title="", content=content, size_hint=(0.86, None),
+                          height=dp(190), auto_dismiss=False,
+                          separator_color=(0.9, 0.9, 0.92, 1))
+            cancel_b.bind(on_release=lambda *a: popup.dismiss())
+            ok_b.bind(on_release=lambda *a: (popup.dismiss(),
+                                             self.do_clear_cache()))
+            popup.open()
+        except Exception:
+            crashlog.write("清除缓存确认框失败:\n" + traceback.format_exc())
+
+    def do_clear_cache(self):
+        """删除本地课表缓存与登录状态，回到登录页。"""
+        try:
+            from schedule_data import (_cache_file, _session_file,
+                                       app_data_dir)
+            removed = []
+            for p in (_cache_file(), _session_file(),
+                      os.path.join(app_data_dir(), "session_cookies.json")):
+                if os.path.exists(p):
+                    os.remove(p)
+                    removed.append(os.path.basename(p))
+            crashlog.write(f"已清除本地缓存: {removed}")
+            App.get_running_app().reset_to_login()
+        except Exception:
+            crashlog.write("清除缓存失败:\n" + traceback.format_exc())
+
     def do_sync(self):
         self.sync_btn.disabled = True
         App.get_running_app().refresh_async(self._synced)
@@ -727,14 +1186,171 @@ class ScheduleApp(App):
         self._login = None
         self._main = None
         self._toast_lbl = None
+        self.settings = Settings()
+        self._system_dark = None        # 系统当前是否深色（None=未知）
+        self._theme_listener = None     # Android 配置变化监听器引用
+
+    # ---- 外观 ----
+
+    def read_system_dark(self) -> bool | None:
+        """读取系统当前是否为深色模式。
+
+        Kivy 本身没有主题 API，桌面端也拿不到，因此：
+          - Android：读 Configuration.uiMode 的 UI_MODE_NIGHT_* 位
+          - 其它平台：返回 None，由调用方决定兜底策略
+        """
+        try:
+            from kivy.utils import platform
+            if platform != "android":
+                return None
+        except Exception:
+            return None
+        try:
+            from jnius import autoclass, cast
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            activity = PythonActivity.mActivity
+            if activity is None:
+                return None
+            Configuration = autoclass("android.content.res.Configuration")
+            context = cast("android.content.Context", activity)
+            config = context.getResources().getConfiguration()
+            mask = config.uiMode & Configuration.UI_MODE_NIGHT_MASK
+            return mask == Configuration.UI_MODE_NIGHT_YES
+        except Exception:
+            crashlog.write("读取系统深色模式失败:\n" + traceback.format_exc())
+            return None
+
+    def _start_system_theme_watch(self):
+        """监听系统深色模式切换，在「跟随系统」时自动换肤。
+
+        Android 的深色模式变化会触发 Configuration 变更。
+        这里用 ComponentCallbacks.onConfigurationChanged 捕获，
+        注册到 Application 上（比注册到 Activity 更稳定，
+        Activity 重建后监听不会丢）。
+        """
+        try:
+            from kivy.utils import platform
+            if platform != "android":
+                return
+            from jnius import autoclass, PythonJavaClass, java_method
+
+            app_self = self
+
+            class _ThemeWatcher(PythonJavaClass):
+                __javainterfaces__ = ["android/content/ComponentCallbacks"]
+                __javacontext__ = "app"
+
+                @java_method("(Landroid/content/res/Configuration;)V")
+                def onConfigurationChanged(self, new_config):
+                    try:
+                        Configuration = autoclass(
+                            "android.content.res.Configuration")
+                        mask = (new_config.uiMode
+                                & Configuration.UI_MODE_NIGHT_MASK)
+                        dark = (mask == Configuration.UI_MODE_NIGHT_YES)
+                        if app_self._system_dark == dark:
+                            return
+                        app_self._system_dark = dark
+                        crashlog.write(f"系统外观变化: dark={dark}")
+                        # 仅当用户选择「跟随系统」时才重建界面
+                        if app_self.settings.appearance == "system":
+                            Clock.schedule_once(
+                                lambda dt: app_self.apply_appearance(None),
+                                0)
+                    except Exception:
+                        crashlog.write(
+                            "处理系统外观变化失败:\n" + traceback.format_exc())
+
+                @java_method("()V")
+                def onLowMemory(self):
+                    pass
+
+            watcher = _ThemeWatcher()
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            activity = PythonActivity.mActivity
+            if activity is None:
+                return
+            context = activity.getApplicationContext()
+            context.registerComponentCallbacks(watcher)
+            self._theme_listener = watcher      # 保持引用，避免被回收
+            crashlog.write("已注册系统外观监听")
+        except Exception:
+            crashlog.write("注册系统外观监听失败:\n" + traceback.format_exc())
+
+    def resolve_theme(self) -> str:
+        """把 appearance 设置解析成实际生效的 "light" / "dark"。"""
+        mode = self.settings.appearance
+        if mode == "light":
+            return "light"
+        if mode == "dark":
+            return "dark"
+
+        # 跟随系统：真实读取 Android 的夜间模式位
+        if self._system_dark is None:
+            self._system_dark = self.read_system_dark()
+
+        if self._system_dark is not None:
+            return "dark" if self._system_dark else "light"
+
+        # 非 Android（桌面调试）拿不到系统设置，按时间粗略判断，
+        # 便于在电脑上预览两种配色。
+        try:
+            import datetime as _dt
+            h = _dt.datetime.now().hour
+            return "dark" if (h >= 19 or h < 7) else "light"
+        except Exception:
+            return "light"
+
+    def apply_appearance(self, mode: str | None = None, rebuild: bool = True):
+        """切换外观并重建界面。
+
+        颜色是在构建控件时读取的，所以切换主题必须重建界面，
+        否则已经画好的卡片、文字仍是旧配色。
+        """
+        try:
+            if mode is not None:
+                self.settings.appearance = mode
+            resolved = self.resolve_theme()
+            TH.mode = resolved
+            Window.clearcolor = TH.BG
+            crashlog.write(f"外观: 设置={self.settings.appearance} 生效={resolved}")
+            if rebuild:
+                self._rebuild_current_screen()
+        except Exception:
+            crashlog.write("切换外观失败:\n" + traceback.format_exc())
+
+    def _rebuild_current_screen(self):
+        """重建当前页面，使新配色生效，同时保留登录态与课表数据。"""
+        try:
+            if self.sm is None:
+                return
+            current = self.sm.current
+            if current == "main" and self.model is not None:
+                self._main = None
+                self.goto_main()
+            elif current == "login":
+                self._login = None
+                self.goto_login()
+            else:
+                self.goto_login()
+        except Exception:
+            crashlog.write("重建界面失败:\n" + traceback.format_exc())
 
     def build(self):
-        Window.clearcolor = C_BG
+        # 先应用一次外观，保证首帧配色正确
+        try:
+            self.settings = Settings.load()
+            TH.mode = self.resolve_theme()
+        except Exception:
+            TH.mode = "light"
+        Window.clearcolor = TH.BG
         self.sm = ScreenManager()
         return self.sm
 
     def on_start(self):
         try:
+            # 先注册系统外观监听，保证「跟随系统」能实时响应切换
+            self._start_system_theme_watch()
             self._bootstrap()
             Clock.schedule_interval(self._tick_all, 1.0)
         except Exception:
@@ -775,6 +1391,22 @@ class ScheduleApp(App):
         self.sm.clear_widgets()
         self.sm.add_widget(self._main)
         self._main.build_ui()
+
+    def reset_to_login(self):
+        """清除缓存后回到登录页：丢弃内存状态与旧 client。"""
+        self.model = None
+        self._client = None
+        self._main = None
+        if self._login is not None:
+            try:
+                self._login.phone.text = ""
+                self._login.pwd.text = ""
+                self._login.tip.text = ""
+                self._login.btn.disabled = False
+                self._login.btn.text = "登 录"
+            except Exception:
+                pass
+        self.goto_login()
 
     def _client_get(self):
         if self._client is None:

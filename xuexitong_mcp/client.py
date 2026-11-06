@@ -43,6 +43,8 @@ AES_KEY = AES_IV = b"u2oh6Vu^HWe4_AES"
 URL_LOGIN = "https://passport2.chaoxing.com/fanyalogin"
 URL_BASE = "https://i.chaoxing.com/base"
 URL_SCHEDULE = "https://kb.chaoxing.com/pc/curriculum/getMyLessons"
+# 学习通当前的课表接口：需带 curriculumUuid，否则返回空 lessonArray。
+URL_SCHEDULE_OTHER = "https://kb.chaoxing.com/pc/curriculum/getOtherLessons"
 URL_COURSELIST = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata"
 URL_STUMIDDLE = "https://mooc1.chaoxing.com/visit/stucoursemiddle"
 URL_DATALIST = "https://mooc2-ans.chaoxing.com/mooc2-ans/coursedata/stu-datalist"
@@ -608,16 +610,58 @@ class ChaoxingClient:
             pass
         return profile
 
+    def _schedule_uuid(self) -> str:
+        """取课表 UUID（curriculumUuid），带缓存。
+
+        学习通已把课表数据从 getMyLessons 迁到 getOtherLessons，
+        后者必须带 curriculumUuid 才返回数据；不带就只回空数组。
+        注意这个 UUID 出现在 curriculum.uuid 里，形如
+        "30a2f0bb-54ee-46c7-9878-d9bdf12c057a"。
+        """
+        uuid = getattr(self, "_cur_uuid", None)
+        if uuid:
+            return uuid
+        try:
+            j = self.post(URL_SCHEDULE, data={}).json()
+            cur = (j.get("data") or {}).get("curriculum") or {}
+            uuid = cur.get("uuid") or ""
+        except Exception:
+            uuid = ""
+        self._cur_uuid = uuid
+        return uuid
+
     def fetch_schedule(self, week: int | None = None) -> dict:
         """课表：{curriculum: {...}, lessons: [...]}。
 
-        关键协议：getMyLessons 不带参数只返回"当前周"的课（每条的 weeks
-        就是当前周数，不是全学期！），带 {"week": N} 才返回第 N 周的课。
-        week=None 走默认（当前周）。
+        接口选择（重要）：
+            现在主用 getOtherLessons + curriculumUuid。
+            旧的 getMyLessons 对部分账号只返回空 lessonArray
+            （curriculum 里 lessonLength 甚至是 0），已不可靠。
+            getOtherLessons 需要显式传 curriculumUuid，不传会报
+            "非法请求,参数不能为空"。
 
-        另注意 dayOfWeek 为 1 基（1=周一 … 7=周日），服务端下发的 day
-        字段（首周日期）可交叉验证。
+        协议：不带 week 只返回"当前周"的课（每条 weeks 即当前周数，
+        不是全学期！），带 week=N 才返回第 N 周。dayOfWeek 为 1 基。
         """
+        uuid = self._schedule_uuid()
+        if uuid:
+            params = {"curriculumUuid": uuid}
+            if week:
+                params["week"] = week
+            r = self.get(URL_SCHEDULE_OTHER, params=params)
+            try:
+                j = r.json()
+            except Exception:
+                j = None
+            if j and j.get("result") == 1:
+                body = j.get("data") or {}
+                cur = body.get("curriculum") or {}
+                if cur and not cur.get("uuid"):
+                    cur["uuid"] = uuid
+                return {"curriculum": cur,
+                        "lessons": body.get("lessonArray") or []}
+
+        # 回退到旧接口（兼容尚未迁移的学校/账号）
         data = {"week": week} if week else {}
         j = self.post(URL_SCHEDULE, data=data).json()
         if j.get("result") != 1:

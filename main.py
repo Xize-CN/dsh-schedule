@@ -813,7 +813,11 @@ class ScheduleApp(App):
                 crashlog.write(f"已回退到旧缓存（{len(old.lessons)} 条）")
                 self.model = old
                 return
-            crashlog.write("无可用旧缓存，保持当前空状态")
+            # 连旧缓存都没有：保持空状态，但**绝不写盘**。
+            # 以前这里没有 return，会继续走到 save_cache()，
+            # 把「空课表」落盘，导致下次启动连旧数据都读不到。
+            crashlog.write("无可用旧缓存，保持当前空状态（不写入缓存）")
+            return
 
         try:
             removed = self.model.prune_past()

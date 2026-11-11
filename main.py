@@ -74,6 +74,128 @@ WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
 # 版本号：与 buildozer.spec 的 version 保持一致，显示在登录页的测试版标识上
 APP_VERSION = "0.9.0"
 
+
+# ---------------------------------------------------------------------------
+# 全面屏 / 安全区
+# ---------------------------------------------------------------------------
+#
+# 全面屏手机上，状态栏、刘海、底部手势条会覆盖窗口内容。Kivy 的窗口
+# 默认铺满整屏，界面元素若直接贴边就会被遮住。这里读取系统栏的实际
+# 高度，由各页面根布局加内边距避开。
+#
+# 单位说明：Android 返回的是真实像素，Kivy 布局用 dp，需用 dp() 换算。
+
+_INSETS_CACHE = {"top": None, "bottom": None}
+
+
+def read_system_insets() -> tuple[float, float]:
+    """返回 (顶部安全区, 底部安全区)，单位 dp。桌面环境返回 (0, 0)。"""
+    if _INSETS_CACHE["top"] is not None:
+        return (_INSETS_CACHE["top"], _INSETS_CACHE["bottom"])
+
+    try:
+        from kivy.utils import platform
+        if platform != "android":
+            _INSETS_CACHE["top"], _INSETS_CACHE["bottom"] = 0.0, 0.0
+            return (0.0, 0.0)
+    except Exception:
+        _INSETS_CACHE["top"], _INSETS_CACHE["bottom"] = 0.0, 0.0
+        return (0.0, 0.0)
+
+    top = bottom = 0.0
+    try:
+        from jnius import autoclass, cast
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        activity = PythonActivity.mActivity
+        if activity is not None:
+            Build = autoclass("android.os.Build")
+            sdk = int(Build.VERSION.SDK_INT)
+            context = cast("android.content.Context", activity)
+            res = context.getResources()
+            density = res.getDisplayMetrics().density or 1.0
+
+            if sdk >= 30:
+                # API 30+：用 WindowInsets 精确读取系统栏 + 刘海
+                try:
+                    WindowInsets = autoclass("android.view.WindowInsets")
+                    Type = autoclass("android.view.WindowInsets$Type")
+                    decor = activity.getWindow().getDecorView()
+                    insets = decor.getRootWindowInsets()
+                    if insets is not None:
+                        bars = insets.getInsets(
+                            Type.systemBars() | Type.displayCutout())
+                        top = bars.top / density
+                        bottom = bars.bottom / density
+                except Exception:
+                    crashlog.write("WindowInsets 读取失败:\n"
+                                   + traceback.format_exc())
+
+            if top <= 0:
+                # 兜底：读系统资源里的状态栏高度
+                try:
+                    rid = res.getIdentifier("status_bar_height",
+                                            "dimen", "android")
+                    if rid > 0:
+                        top = res.getDimensionPixelSize(rid) / density
+                except Exception:
+                    pass
+            if bottom <= 0:
+                try:
+                    rid = res.getIdentifier("navigation_bar_height",
+                                            "dimen", "android")
+                    if rid > 0:
+                        bottom = res.getDimensionPixelSize(rid) / density
+                except Exception:
+                    pass
+    except Exception:
+        crashlog.write("读取系统安全区失败:\n" + traceback.format_exc())
+
+    # 读不到时给状态栏留一个保守值，至少不会顶到刘海下面
+    if top <= 0:
+        top = 24.0
+
+    crashlog.write(f"安全区: top={top:.1f}dp bottom={bottom:.1f}dp")
+    _INSETS_CACHE["top"], _INSETS_CACHE["bottom"] = top, bottom
+    return (top, bottom)
+
+
+def enable_edge_to_edge():
+    """让内容延伸到系统栏下方，并让系统栏图标跟随主题明暗。"""
+    try:
+        from kivy.utils import platform
+        if platform != "android":
+            return
+    except Exception:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        activity = PythonActivity.mActivity
+        if activity is None:
+            return
+        Build = autoclass("android.os.Build")
+        sdk = int(Build.VERSION.SDK_INT)
+        window = activity.getWindow()
+
+        if sdk >= 30:
+            try:
+                Appearance = autoclass(
+                    "android.view.WindowInsetsController$Appearance")
+                ctrl = window.getInsetsController()
+                if ctrl is not None:
+                    # 深色主题 → 系统栏用浅色图标（不加 LIGHT 标志）
+                    # 浅色主题 → 系统栏用深色图标（加 LIGHT 标志）
+                    light = (Appearance.APPEARANCE_LIGHT_STATUS_BARS
+                             | Appearance.APPEARANCE_LIGHT_NAVIGATION_BARS)
+                    flags = 0 if TH.mode == "dark" else light
+                    ctrl.setSystemBarsAppearance(flags, light)
+            except Exception:
+                crashlog.write("设置系统栏图标颜色失败:\n"
+                               + traceback.format_exc())
+        crashlog.write("已启用 edge-to-edge")
+    except Exception:
+        crashlog.write("启用 edge-to-edge 失败:\n" + traceback.format_exc())
+
 PALETTE = [
     (0.26, 0.53, 0.96), (0.91, 0.34, 0.35), (0.16, 0.68, 0.51),
     (0.95, 0.61, 0.19), (0.55, 0.40, 0.87), (0.13, 0.65, 0.76),
@@ -437,6 +559,52 @@ class LessonCard(Widget):
         self._name.pos = (base_x, base_y + y)
 
 
+class RoundedInput(TextInput):
+    """圆角背景的输入框。
+
+    TextInput 的 background_color 只能画直角矩形。这里把自身背景设为
+    透明，再用 canvas.before 画一个圆角矩形垫底。
+
+    ⚠️ 绘制顺序很关键：TextInput 会把 hint_text 的文字也画在
+    canvas.before 里，若把圆角矩形追加在后面，会正好盖住提示文字
+    （实测整个输入框变成空白）。因此必须 insert 到 canvas.before
+    的**最前面**。
+    """
+
+    def __init__(self, bg=None, border=None, radius=dp(12), **kw):
+        kw.setdefault("background_normal", "")
+        kw.setdefault("background_color", (0, 0, 0, 0))
+        kw.setdefault("background_active", "")
+        kw.setdefault("background_disabled_normal", "")
+        super().__init__(**kw)
+        if bg is None:
+            bg = TH.CARD
+        self._bgc = bg
+        self._radius = radius
+        self._border = border or TH.LINE
+
+        from kivy.graphics import InstructionGroup
+        self._bg_group = InstructionGroup()
+        self._bg_group.add(Color(*self._border))
+        self._outline = RoundedRectangle(radius=[radius])
+        self._bg_group.add(self._outline)
+        self._bg_group.add(Color(*bg))
+        self._round = RoundedRectangle(radius=[radius])
+        self._bg_group.add(self._round)
+        self.canvas.before.insert(0, self._bg_group)
+
+        self.bind(pos=self._sync_bg, size=self._sync_bg)
+        self._sync_bg()
+
+    def _sync_bg(self, *_):
+        ow = dp(1)
+        self._outline.pos = self.pos
+        self._outline.size = self.size
+        self._round.pos = (self.x + ow, self.y + ow)
+        self._round.size = (max(0, self.width - ow * 2),
+                            max(0, self.height - ow * 2))
+
+
 class FlatButton(Button):
     """圆角填充按钮。"""
 
@@ -471,7 +639,12 @@ class FlatButton(Button):
 class LoginScreen(Screen):
     def __init__(self, **kw):
         super().__init__(**kw)
-        root = BoxLayout(orientation="vertical", padding=dp(24), spacing=dp(12))
+        # 全面屏：左右各留 24dp，上下避开状态栏/导航栏
+        ins_top, ins_bottom = read_system_insets()
+        root = BoxLayout(orientation="vertical",
+                         padding=(dp(24), ins_bottom + dp(12),
+                                  dp(24), ins_top + dp(8)),
+                         spacing=dp(12))
 
         root.add_widget(Widget(size_hint_y=0.10))
         root.add_widget(label("学习通课表", size=26, bold=True,
@@ -505,20 +678,20 @@ class LoginScreen(Screen):
 
         root.add_widget(Widget(size_hint_y=0.03))
 
-        self.phone = TextInput(
+        self.phone = RoundedInput(
             hint_text="手机号", multiline=False, input_type="number",
             size_hint_y=None, height=dp(48), font_size=dp(15),
-            background_normal="", background_color=TH.CARD,
             foreground_color=TH.TEXT, cursor_color=TH.ACCENT,
-            padding=[dp(12), dp(14), dp(12), dp(12)])
+            hint_text_color=TH.HINT,
+            padding=[dp(14), dp(14), dp(12), dp(12)])
         root.add_widget(self.phone)
 
-        self.pwd = TextInput(
+        self.pwd = RoundedInput(
             hint_text="密码", multiline=False, password=True,
             size_hint_y=None, height=dp(48), font_size=dp(15),
-            background_normal="", background_color=TH.CARD,
             foreground_color=TH.TEXT, cursor_color=TH.ACCENT,
-            padding=[dp(12), dp(14), dp(12), dp(12)])
+            hint_text_color=TH.HINT,
+            padding=[dp(14), dp(14), dp(12), dp(12)])
         root.add_widget(self.pwd)
 
         self.btn = FlatButton(text="登 录", size_hint_y=None, height=dp(48))
@@ -752,7 +925,12 @@ class MainScreen(Screen):
 
     def build_ui(self):
         self.clear_widgets()
-        root = BoxLayout(orientation="vertical")
+        # 全面屏安全区：内容避开状态栏/刘海与底部手势条。
+        # 背景仍由 Window.clearcolor 铺满整屏，只有控件不贴边。
+        ins_top, ins_bottom = read_system_insets()
+        pad_bottom = ins_bottom + dp(4) if ins_bottom > 0 else 0
+        root = BoxLayout(orientation="vertical",
+                         padding=(0, pad_bottom, 0, ins_top))
 
         # 顶部
         # 标题要"真正居中于整行"，而不是居中于(整行 - 刷新按钮)。
@@ -772,13 +950,11 @@ class MainScreen(Screen):
 
         # 更多操作入口：刷新 / 清除本地缓存 收进二级菜单，
         # 避免顶栏按钮越加越多。
-        self.sync_btn = Button(text="···", size_hint=(None, None),
-                               size=(dp(60), dp(32)), font_size=dp(16),
-                               background_normal="",
-                               background_color=(0.26, 0.53, 0.96, 0.12),
-                               color=TH.ACCENT)
+        self.sync_btn = FlatButton(text="···", bg=TH.CHIP, fg=TH.ACCENT,
+                                   size_hint=(None, None),
+                                   size=(dp(60), dp(32)), font_size=dp(16))
         self.sync_btn.pos_hint = {"right": 0.96, "center_y": 0.5}
-        self.sync_btn.bind(on_release=lambda *a: self.open_menu())
+        self.sync_btn.bind(on_release=lambda a: self.open_menu())
         top.add_widget(self.sync_btn)
 
         root.add_widget(top)
@@ -1349,6 +1525,10 @@ class ScheduleApp(App):
 
     def on_start(self):
         try:
+            # 全面屏：先启用 edge-to-edge 并读一次安全区，
+            # 再构建界面，保证首帧内边距就正确
+            enable_edge_to_edge()
+            read_system_insets()
             # 先注册系统外观监听，保证「跟随系统」能实时响应切换
             self._start_system_theme_watch()
             self._bootstrap()
